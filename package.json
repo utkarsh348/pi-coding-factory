@@ -1,0 +1,10 @@
+{
+  "name": "pi-coding-factory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "keywords": ["pi-package", "coding-agent"],
+  "engines": { "node": ">=22.19" },
+  "scripts": { "test": "node --test tests/*.test.mjs" },
+  "pi": { "extensions": ["./extensions/index.ts"], "skills": ["./skills"] }
+}
