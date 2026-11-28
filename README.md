@@ -1,45 +1,64 @@
-# Pi coding factory
+# Pi Coding Factory
 
-A small Pi package for planning with Codex Terra, implementing bounded tasks in Git worktrees, and investigating integrations with Codex Luna.
-It uses existing Codex and OpenCode credentials. It does not store credentials.
+Run a batch of GitHub issues or a local feature plan from Pi. Codex Terra plans and reviews the diffs. DeepSeek through OpenCode Go implements and repairs them when included usage is available. Codex Luna implements when Go is unavailable and handles external service verification.
 
 ## Install
 
-Install Node.js 22.19 or newer, Git, [Pi](https://github.com/earendil-works/pi), [Codex CLI](https://developers.openai.com/codex/cli/), and [OpenCode](https://opencode.ai/). Sign in to the providers you intend to use. Check the exact model IDs available in your accounts.
+Use Node.js 22.19 or newer, Git, Pi 1.7 or newer, and a signed-in Codex CLI. Install and authenticate GitHub CLI to use GitHub issues. For OpenCode Go, install pnpm and connect your existing Console account once. The factory does not require a manually supplied API key.
 
 ```sh
+npx @opencode/console setup pi
 pi install git:github.com/utkarsh348/pi-coding-factory
+pi install npm:pi-web-search
 ```
 
-Start Pi in a trusted Git repository. Ask it to use the `coding-factory` skill. Pi discovers project `.agents/skills` and shared `~/.agents/skills` separately. This package does not copy or install private skills.
+If Extra Usage is disabled on your Go account, start Pi with `FACTORY_GO_INCLUDED_ONLY=1 pi`. That setting tells the factory to check the account's rolling, weekly, and monthly meters before dispatching. It does not change the account's billing settings. The factory asks Console for a short-lived token to read the meters and uses the Pi Console connection for the worker. Luna handles implementation when the gate fails.
 
-## Example
+Install a specific revision with `pi install git:github.com/utkarsh348/pi-coding-factory@COMMIT`. To upgrade or roll back an existing pin, replace the package entry with the desired revision and restart Pi.
 
-Ask Pi: “Use coding-factory to plan issue 42, then implement the accepted fix.”
-Pi can call `coding_factory_codex` with `plan`, then `coding_factory_implement` with a bounded task. The worker creates a detached worktree from the current commit and returns its path. Inspect `git -C <worktree> status --short`, the diff, untracked files, and tests before applying changes. Uncommitted changes in the original checkout are not included.
+## Run a batch
 
-`coding_factory_codex` with `integration` starts a read-only Luna investigation. Configure the required MCP servers separately in Codex, and verify their permissions in that session. Planning uses `gpt-6.1-terra`; integration and fallback implementation use `gpt-6-luna`. If a model is not available, the tool reports failure; change the package configuration for your account rather than assuming another model ran.
+From a feature branch in a trusted repository, add a project configuration file named `.factory.json`. List setup and verification commands as arrays of arguments. For a pnpm application, a starting point is:
 
-## OpenCode Go
+```json
+{
+  "setup": [["pnpm", "install", "--frozen-lockfile"]],
+  "checks": [["pnpm", "test"], ["pnpm", "lint"]]
+}
+```
 
-The default implementation worker is Codex Luna. To use DeepSeek through Go, connect Pi with `npx @opencode/console setup pi`. The worker uses that connection; no separate API key is required. Disable Extra Usage in OpenCode's account settings, then set `FACTORY_GO_INCLUDED_ONLY=1` before starting Pi. This variable is your explicit statement that Extra Usage is disabled; the package cannot verify that setting.
+Setup runs in the isolated checkouts, so use it to install dependencies. Terra selects required checks by index. List only commands you trust to run against changes in that repository. Keep credentials and private source material outside worktrees and prompts.
 
-The factory obtains a short-lived Console token and checks Go's rolling, weekly, and monthly usage meters before dispatch. It runs the worker through Pi so the Console extension supplies its connection. The token is not stored or included in the worker prompt. It uses `opencode-go/deepseek-v4.1-flash` only when all meters are available and below their limits. Otherwise it selects Codex Luna. The model alias does not prove a specific serving revision. A running task can exhaust its allowance, so the account-level Extra Usage setting matters throughout the run.
+```text
+/factory doctor
+/factory list --label ready --limit 10
+/factory plan --issues 12,14
+/factory run --issues 12,14
+/factory run --label ready --limit 5
+/factory plan --plan docs/OPENCODE_HANDOFF.md
+/factory run --plan docs/OPENCODE_HANDOFF.md
+/factory verify --service vercel --target "my-project, feature branch, Preview"
+/factory verify --service supabase --target "my-preview-project-reference"
+/factory-cancel
+```
 
-## Search and skills
+Use an existing GitHub label or explicit issue numbers. In a local Markdown plan, describe each change, its dependencies, and how to verify it. A local plan does not need GitHub authentication. To attach its verification evidence to an open GitHub issue, use `--plan docs/features.md --link 18`. `plan` previews the tasks and `run` plans again against the current branch. `verify` runs a read-only service probe through Codex Luna and names the observed MCP calls. Configure the service in Codex CLI first. MCP access can differ between desktop and spawned sessions.
 
-Pi can load a separately installed search extension, such as `pi-exa-search`. That extension requires an Exa API key and its provider's usage terms apply. This package does not install third-party search software or send queries itself. Pi's normal project and shared skill discovery exposes your design, review, and code quality skills; verify their compatibility with the installed harness.
+Pi and Codex use their installed shared skills and each project's instructions. The factory excludes project-local Pi executable extensions in child workers. Put project instructions in a tracked `AGENTS.md` and install reusable skills in your agent's shared skill directory. Use `pi-web-search` from an interactive Pi session with a supported model, such as a Codex OAuth model. Provider support and usage limits apply. DeepSeek through Go uses a different API and should not be assumed to support this extension's native search.
 
-## Boundaries
+## What a run changes
 
-The factory does not merge, push, deploy, or clean up a worker's worktree. A worktree separates checkouts; it is not a security sandbox. The worker prompt restricts scope, but does not enforce file or network isolation. Codex's read-only sandbox covers local file writes, not necessarily remote MCP mutations. Review account permissions and approve remote actions under your own rules. Treat model output as untrusted, and never include secrets or private chat exports in task prompts.
+Up to two ready tasks with disjoint file sets can run together. Terra reviews each captured diff. The factory can send a task back for two repair rounds. Integration runs serially on a separate checkout and publishes checked commits to the original feature branch on `origin`. The run stops publication if the starting branch has moved. The original checkout, including uncommitted files, stays intact. After publication, use a separate clean checkout to inspect the remote result or bring it into your local branch once your edits are safe.
 
-No automatic retry occurs after a worker starts. An interrupted or failed task may have changed its worktree; inspect it before reassignment. Worktrees are kept in `~/.pi-coding-factory/worktrees`. Remove them explicitly with `git worktree remove` after review.
+The factory records issue evidence with comments on mapped GitHub issues. Existing issues stay open for a maintainer to confirm any acceptance criteria outside the run. Worktree paths, model, commit, and check results are recorded in `~/.pi-coding-factory/runs/`. When a run fails or you cancel it, inspect the report and the retained worktrees before running it again. A completed or partial worker is not automatically relaunched. Remove finished worktrees with `git worktree remove` after review.
 
-## Verify
+A worktree separates checkouts. It is not an OS sandbox. Use the factory in repositories whose project instructions and check commands you trust.
+
+## Verify changes to the factory
 
 ```sh
-node --test tests/*.test.mjs
+npm test
+git diff --check
 ```
 
-The tests exercise routing, failure handling, command arguments, and worktree isolation using stub workers. They do not prove that your subscriptions, live MCP services, or model providers are available.
+The test suite uses disposable Git repositories for scope enforcement, repairs, dependencies, and branch races. A live subscription and connected MCP services are required to verify those integrations.

@@ -10,6 +10,11 @@ const okMeters = { usage: Object.fromEntries(['rolling','weekly','monthly'].map(
 const response = data => async () => ({ ok: true, json: async () => data });
 const consoleToken = async () => ({ code: 0, stdout: JSON.stringify({ access_token: 'test-token' }) });
 
+const codexDone = () => ({ code: 0, stdout: [
+  { type: 'item.completed', item: { type: 'agent_message', text: 'done' } },
+  { type: 'turn.completed' },
+].map(e => JSON.stringify(e)).join('\n') });
+
 test('Go requires Console credentials, included-only confirmation and three healthy meters', async () => {
   assert.equal((await selectWorker({ env: {} })).provider, 'codex');
   const env = { FACTORY_GO_INCLUDED_ONLY: '1' };
@@ -24,7 +29,7 @@ test('Go requires Console credentials, included-only confirmation and three heal
 
 test('Codex routing preserves shell metacharacters as data and reports failures', async () => {
   let call;
-  const exec = async (...args) => { call = args; return { code: 0, stdout: 'ok' }; };
+  const exec = async (...args) => { call = args; return codexDone(); };
   assert.equal((await runCodex(exec, { task: 'check $(touch bad)', cwd: '/repo', role: 'plan' })).ok, true);
   assert.equal(call[0], 'codex'); assert.equal(call[1][2], 'gpt-6.1-terra');
   assert.ok(call[1].at(-1).includes('$(touch bad)'));
@@ -51,7 +56,7 @@ test('worker changes a separate worktree and leaves dirty checkout untouched', a
     await writeFile(join(repo, 'file.txt'), 'original dirty');
     let workerCall;
     const exec = async (cmd, args, opts) => {
-      if (cmd === 'codex') { workerCall = { args, opts }; await writeFile(join(opts.cwd, 'file.txt'), 'worker change'); return { code: 0, stdout: 'done' }; }
+      if (cmd === 'codex') { workerCall = { args, opts }; await writeFile(join(opts.cwd, 'file.txt'), 'worker change'); return codexDone(); }
       return realExec(cmd, args, opts);
     };
     const result = await runWorker(exec, { task: 'change file', cwd: repo, env: {}, worktreeRoot: join(dir, 'worktrees') });
@@ -84,7 +89,10 @@ test('healthy included Go capacity dispatches DeepSeek in the worktree', async (
   const exec = async (cmd, args, opts) => {
     if (cmd === 'git') return { code: 0, stdout: '/repo' };
     if (cmd === 'pnpm') return consoleToken();
-    call = { cmd, args, opts }; return { code: 0, stdout: 'done' };
+    call = { cmd, args, opts };
+    return { code: 0, stdout: JSON.stringify({ type: 'message_end', message: {
+      role: 'assistant', provider: 'opencode-go', model: 'deepseek-v4.1-flash', stopReason: 'stop', content: [{ type: 'text', text: 'done' }],
+    } }) };
   };
   const fs = { mkdir: async () => {}, mkdtemp: async () => '/tmp/factory-worktree' };
   const env = { FACTORY_GO_INCLUDED_ONLY: '1' };
@@ -92,6 +100,7 @@ test('healthy included Go capacity dispatches DeepSeek in the worktree', async (
   assert.equal(result.provider, 'opencode-go');
   assert.match(result.text, /model: opencode-go\/deepseek-v4\.1-flash/);
   assert.equal(call.cmd, 'pi');
-  assert.deepEqual(call.args.slice(0, 5), ['--no-session', '--model', 'opencode-go/deepseek-v4.1-flash', '-p', '--']);
+  assert.deepEqual(call.args.slice(0, 8), ['--no-session', '--no-mcp', '--no-approve', '--tools', 'read,edit,write,bash', '--mode', 'json', '--model']);
+  assert.equal(result.ok, true);
   assert.equal(call.opts.cwd, '/tmp/factory-worktree');
 });
