@@ -57,5 +57,5 @@ export async function runWorker(exec, { task, cwd, signal, env = process.env, fe
     ? ['run', '--model', selected.model, '--format', 'json', '--', prompt]
     : ['exec', '-m', selected.model, '-s', 'workspace-write', '-C', worktree, '--', prompt];
   const result = await invoke(exec, selected.provider === 'opencode-go' ? 'opencode' : 'codex', args, { cwd: worktree, signal, timeout: TIMEOUT }, selected);
-  return { ...result, worktree, text: `${result.text}\nWorktree retained: ${worktree}\nBased on HEAD; uncommitted changes are not included. Review the diff before integration.` };
+  return { ...result, worktree, text: `Provider: ${selected.provider}; model: ${selected.model}; routing: ${selected.reason}\n${result.text}\nWorktree retained: ${worktree}\nBased on HEAD; uncommitted changes are not included. Review git status, the diff, and untracked files before integration.` };
 }

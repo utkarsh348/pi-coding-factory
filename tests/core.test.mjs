@@ -86,6 +86,7 @@ test('healthy included Go capacity dispatches DeepSeek in the worktree', async (
   const env = { FACTORY_GO_INCLUDED_ONLY: '1', OPENCODE_API_KEY: 'secret' };
   const result = await runWorker(exec, { task: 'fix', cwd: '/repo', env, fs, worktreeRoot: '/tmp', fetchUsage: response(okMeters) });
   assert.equal(result.provider, 'opencode-go');
+  assert.match(result.text, /model: opencode-go\/deepseek-v4\.1-flash/);
   assert.equal(call.cmd, 'opencode');
   assert.deepEqual(call.args.slice(0, 5), ['run', '--model', 'opencode-go/deepseek-v4.1-flash', '--format', 'json']);
   assert.equal(call.opts.cwd, '/tmp/factory-worktree');

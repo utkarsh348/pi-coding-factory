@@ -16,7 +16,7 @@ Start Pi in a trusted Git repository. Ask it to use the `coding-factory` skill. 
 ## Example
 
 Ask Pi: “Use coding-factory to plan issue 42, then implement the accepted fix.”
-Pi can call `coding_factory_codex` with `plan`, then `coding_factory_implement` with a bounded task. The worker creates a detached worktree from the current commit and returns its path. Inspect `git -C <worktree> diff` and its tests before applying changes. Uncommitted changes in the original checkout are not included.
+Pi can call `coding_factory_codex` with `plan`, then `coding_factory_implement` with a bounded task. The worker creates a detached worktree from the current commit and returns its path. Inspect `git -C <worktree> status --short`, the diff, untracked files, and tests before applying changes. Uncommitted changes in the original checkout are not included.
 
 `coding_factory_codex` with `integration` starts a read-only Luna investigation. Configure the required MCP servers separately in Codex, and verify their permissions in that session. Planning uses `gpt-6.1-terra`; integration and fallback implementation use `gpt-6-luna`. If a model is not available, the tool reports failure; change the package configuration for your account rather than assuming another model ran.
 

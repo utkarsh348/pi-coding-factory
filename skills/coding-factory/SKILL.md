@@ -9,7 +9,7 @@ Read the repository's AGENTS.md and applicable skills before starting. Preserve 
 Use `coding_factory_codex` with role `plan` for a read-only Terra plan. Give the planner the task and relevant constraints.
 Split the accepted plan into bounded tasks with acceptance criteria, allowed files, and checks.
 Use `coding_factory_implement` for one task at a time. It creates a detached worktree from HEAD.
-Tell the user that uncommitted changes are not copied. Review its diff and test evidence before integration.
+Tell the user that uncommitted changes are not copied. Review its status, diff, untracked files, and test evidence before integration.
 The tool reports the selected provider and model. A failure can leave a partial worktree; inspect it before retrying.
 Use `coding_factory_codex` with role `integration` for account-connected investigations with Luna.
 Confirm the actual MCP tool is available in that Codex session. Follow the user's authorization rules for remote changes.
