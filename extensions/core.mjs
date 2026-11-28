@@ -27,10 +27,14 @@ async function invoke(exec, cmd, args, options, meta = {}) {
   }
 }
 
-export async function selectWorker({ env = process.env, fetchUsage = fetch } = {}) {
-  if (env.FACTORY_GO_INCLUDED_ONLY !== '1' || !env.OPENCODE_API_KEY) return { provider: 'codex', model: 'gpt-6-luna', reason: 'Go key or included-only billing confirmation unavailable.' };
+export async function selectWorker({ env = process.env, fetchUsage = fetch, exec } = {}) {
+  if (env.FACTORY_GO_INCLUDED_ONLY !== '1' || !exec) return { provider: 'codex', model: 'gpt-6-luna', reason: 'Included-only billing confirmation or Console unavailable.' };
   try {
-    const r = await fetchUsage('https://opencode.ai/inference/go/v1/usage', { headers: { Authorization: `Bearer ${env.OPENCODE_API_KEY}` }, signal: AbortSignal.timeout(10000) });
+    const tokenResult = await exec('pnpm', ['dlx', '@opencode/console', 'token', '--json'], { timeout: 30000 });
+    if (tokenResult.code !== 0 || tokenResult.killed) throw new Error('Console token unavailable.');
+    const token = JSON.parse(tokenResult.stdout).access_token;
+    if (typeof token !== 'string' || !token) throw new Error('Console token unavailable.');
+    const r = await fetchUsage('https://opencode.ai/inference/go/v1/usage', { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000) });
     if (!r.ok) throw new Error('Usage endpoint failed.');
     const usage = (await r.json()).usage;
     if (!['rolling', 'weekly', 'monthly'].every(k => usage?.[k]?.status === 'ok' && Number.isFinite(usage[k].percent) && usage[k].percent < 100)) throw new Error('Go capacity unavailable or unknown.');
@@ -51,11 +55,11 @@ export async function runWorker(exec, { task, cwd, signal, env = process.env, fe
   } catch (e) { return { ok: false, text: `Cannot create worktree directory: ${String(e)}` }; }
   const add = await invoke(exec, 'git', ['worktree', 'add', '--detach', worktree, 'HEAD'], { cwd, signal, timeout: 60000 });
   if (!add.ok) return { ok: false, worktree, text: `Could not create worktree: ${add.text}` };
-  const selected = await selectWorker({ env, fetchUsage });
+  const selected = await selectWorker({ env, fetchUsage, exec });
   const prompt = `Implement the bounded task below in this worktree. Read AGENTS.md and relevant skills. Preserve unrelated files. Do not deploy, push, modify account-connected services, or access private records. Run relevant checks. Report changed files, tests, errors, and unresolved work. Do not commit unless requested.\n\n${task}`;
   const args = selected.provider === 'opencode-go'
-    ? ['run', '--model', selected.model, '--format', 'json', '--', prompt]
+    ? ['--no-session', '--model', selected.model, '-p', '--', prompt]
     : ['exec', '-m', selected.model, '-s', 'workspace-write', '-C', worktree, '--', prompt];
-  const result = await invoke(exec, selected.provider === 'opencode-go' ? 'opencode' : 'codex', args, { cwd: worktree, signal, timeout: TIMEOUT }, selected);
+  const result = await invoke(exec, selected.provider === 'opencode-go' ? 'pi' : 'codex', args, { cwd: worktree, signal, timeout: TIMEOUT }, selected);
   return { ...result, worktree, text: `Provider: ${selected.provider}; model: ${selected.model}; routing: ${selected.reason}\n${result.text}\nWorktree retained: ${worktree}\nBased on HEAD; uncommitted changes are not included. Review git status, the diff, and untracked files before integration.` };
 }

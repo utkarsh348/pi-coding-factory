@@ -22,9 +22,9 @@ Pi can call `coding_factory_codex` with `plan`, then `coding_factory_implement` 
 
 ## OpenCode Go
 
-The default implementation worker is Codex Luna. To use DeepSeek through Go, provide an OpenCode Go key to Pi using the `OPENCODE_API_KEY` environment variable. Disable Extra Usage in OpenCode's account settings, then set `FACTORY_GO_INCLUDED_ONLY=1` before starting Pi. This variable is your explicit statement that Extra Usage is disabled; the package cannot verify that setting.
+The default implementation worker is Codex Luna. To use DeepSeek through Go, connect Pi with `npx @opencode/console setup pi`. The worker uses that connection; no separate API key is required. Disable Extra Usage in OpenCode's account settings, then set `FACTORY_GO_INCLUDED_ONLY=1` before starting Pi. This variable is your explicit statement that Extra Usage is disabled; the package cannot verify that setting.
 
-The factory checks Go's rolling, weekly, and monthly usage meters before dispatch. It uses `opencode-go/deepseek-v4.1-flash` only when all meters are available and below their limits. Otherwise it selects Codex Luna. The model alias does not prove a specific serving revision. A running task can exhaust its allowance, so the account-level Extra Usage setting matters throughout the run.
+The factory obtains a short-lived Console token and checks Go's rolling, weekly, and monthly usage meters before dispatch. It runs the worker through Pi so the Console extension supplies its connection. The token is not stored or included in the worker prompt. It uses `opencode-go/deepseek-v4.1-flash` only when all meters are available and below their limits. Otherwise it selects Codex Luna. The model alias does not prove a specific serving revision. A running task can exhaust its allowance, so the account-level Extra Usage setting matters throughout the run.
 
 ## Search and skills
 

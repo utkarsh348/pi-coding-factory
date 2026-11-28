@@ -8,15 +8,18 @@ import { runCodex, runWorker, selectWorker } from '../extensions/core.mjs';
 
 const okMeters = { usage: Object.fromEntries(['rolling','weekly','monthly'].map(k => [k, { status: 'ok', percent: 30 }])) };
 const response = data => async () => ({ ok: true, json: async () => data });
+const consoleToken = async () => ({ code: 0, stdout: JSON.stringify({ access_token: 'test-token' }) });
 
-test('Go requires a key, explicit included-only confirmation and three healthy meters', async () => {
+test('Go requires Console credentials, included-only confirmation and three healthy meters', async () => {
   assert.equal((await selectWorker({ env: {} })).provider, 'codex');
-  const env = { FACTORY_GO_INCLUDED_ONLY: '1', OPENCODE_API_KEY: 'secret' };
-  assert.equal((await selectWorker({ env, fetchUsage: response(okMeters) })).model, 'opencode-go/deepseek-v4.1-flash');
+  const env = { FACTORY_GO_INCLUDED_ONLY: '1' };
+  assert.equal((await selectWorker({ env, exec: consoleToken, fetchUsage: response(okMeters) })).model, 'opencode-go/deepseek-v4.1-flash');
   const exhausted = structuredClone(okMeters); exhausted.usage.weekly.percent = 100;
-  assert.equal((await selectWorker({ env, fetchUsage: response(exhausted) })).provider, 'codex');
-  assert.equal((await selectWorker({ env, fetchUsage: async () => { throw Error('offline'); } })).provider, 'codex');
-  assert.equal((await selectWorker({ env, fetchUsage: response({ usage: {} }) })).provider, 'codex');
+  assert.equal((await selectWorker({ env, exec: consoleToken, fetchUsage: response(exhausted) })).provider, 'codex');
+  assert.equal((await selectWorker({ env, exec: consoleToken, fetchUsage: async () => { throw Error('offline'); } })).provider, 'codex');
+  assert.equal((await selectWorker({ env, exec: consoleToken, fetchUsage: response({ usage: {} }) })).provider, 'codex');
+  assert.equal((await selectWorker({ env, exec: async () => ({ code: 1, stderr: 'secret' }), fetchUsage: response(okMeters) })).provider, 'codex');
+  assert.equal((await selectWorker({ env, exec: async () => ({ code: 0, stdout: 'invalid' }), fetchUsage: response(okMeters) })).provider, 'codex');
 });
 
 test('Codex routing preserves shell metacharacters as data and reports failures', async () => {
@@ -80,14 +83,15 @@ test('healthy included Go capacity dispatches DeepSeek in the worktree', async (
   let call;
   const exec = async (cmd, args, opts) => {
     if (cmd === 'git') return { code: 0, stdout: '/repo' };
+    if (cmd === 'pnpm') return consoleToken();
     call = { cmd, args, opts }; return { code: 0, stdout: 'done' };
   };
   const fs = { mkdir: async () => {}, mkdtemp: async () => '/tmp/factory-worktree' };
-  const env = { FACTORY_GO_INCLUDED_ONLY: '1', OPENCODE_API_KEY: 'secret' };
+  const env = { FACTORY_GO_INCLUDED_ONLY: '1' };
   const result = await runWorker(exec, { task: 'fix', cwd: '/repo', env, fs, worktreeRoot: '/tmp', fetchUsage: response(okMeters) });
   assert.equal(result.provider, 'opencode-go');
   assert.match(result.text, /model: opencode-go\/deepseek-v4\.1-flash/);
-  assert.equal(call.cmd, 'opencode');
-  assert.deepEqual(call.args.slice(0, 5), ['run', '--model', 'opencode-go/deepseek-v4.1-flash', '--format', 'json']);
+  assert.equal(call.cmd, 'pi');
+  assert.deepEqual(call.args.slice(0, 5), ['--no-session', '--model', 'opencode-go/deepseek-v4.1-flash', '-p', '--']);
   assert.equal(call.opts.cwd, '/tmp/factory-worktree');
 });
