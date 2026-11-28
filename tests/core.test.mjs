@@ -15,16 +15,15 @@ const codexDone = () => ({ code: 0, stdout: [
   { type: 'turn.completed' },
 ].map(e => JSON.stringify(e)).join('\n') });
 
-test('Go requires Console credentials, included-only confirmation and three healthy meters', async () => {
-  assert.equal((await selectWorker({ env: {} })).provider, 'codex');
-  const env = { FACTORY_GO_INCLUDED_ONLY: '1' };
-  assert.equal((await selectWorker({ env, exec: consoleToken, fetchUsage: response(okMeters) })).model, 'opencode-go/deepseek-v4.1-flash');
+test('Go uses the signed-in Console by default and falls back when capacity cannot be confirmed', async () => {
+  assert.equal((await selectWorker()).provider, 'codex');
+  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: response(okMeters) })).model, 'opencode-go/deepseek-v4.1-flash');
   const exhausted = structuredClone(okMeters); exhausted.usage.weekly.percent = 100;
-  assert.equal((await selectWorker({ env, exec: consoleToken, fetchUsage: response(exhausted) })).provider, 'codex');
-  assert.equal((await selectWorker({ env, exec: consoleToken, fetchUsage: async () => { throw Error('offline'); } })).provider, 'codex');
-  assert.equal((await selectWorker({ env, exec: consoleToken, fetchUsage: response({ usage: {} }) })).provider, 'codex');
-  assert.equal((await selectWorker({ env, exec: async () => ({ code: 1, stderr: 'secret' }), fetchUsage: response(okMeters) })).provider, 'codex');
-  assert.equal((await selectWorker({ env, exec: async () => ({ code: 0, stdout: 'invalid' }), fetchUsage: response(okMeters) })).provider, 'codex');
+  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: response(exhausted) })).provider, 'codex');
+  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: async () => { throw Error('offline'); } })).provider, 'codex');
+  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: response({ usage: {} }) })).provider, 'codex');
+  assert.equal((await selectWorker({ exec: async () => ({ code: 1, stderr: 'secret' }), fetchUsage: response(okMeters) })).provider, 'codex');
+  assert.equal((await selectWorker({ exec: async () => ({ code: 0, stdout: 'invalid' }), fetchUsage: response(okMeters) })).provider, 'codex');
 });
 
 test('Codex routing preserves shell metacharacters as data and reports failures', async () => {
@@ -56,10 +55,11 @@ test('worker changes a separate worktree and leaves dirty checkout untouched', a
     await writeFile(join(repo, 'file.txt'), 'original dirty');
     let workerCall;
     const exec = async (cmd, args, opts) => {
+      if (cmd === 'pnpm') return { code: 1 };
       if (cmd === 'codex') { workerCall = { args, opts }; await writeFile(join(opts.cwd, 'file.txt'), 'worker change'); return codexDone(); }
       return realExec(cmd, args, opts);
     };
-    const result = await runWorker(exec, { task: 'change file', cwd: repo, env: {}, worktreeRoot: join(dir, 'worktrees') });
+    const result = await runWorker(exec, { task: 'change file', cwd: repo, worktreeRoot: join(dir, 'worktrees') });
     assert.equal(result.ok, true); assert.equal(result.provider, 'codex');
     assert.equal(await readFile(join(repo, 'file.txt'), 'utf8'), 'original dirty');
     assert.equal(await readFile(join(result.worktree, 'file.txt'), 'utf8'), 'worker change');
@@ -71,16 +71,16 @@ test('a failed worker is not retried and its worktree is reported', async () => 
   const calls = [];
   const exec = async (cmd, args) => { calls.push(cmd); return cmd === 'git' ? { code: 0, stdout: '/repo' } : { code: 1, stderr: 'worker failed' }; };
   const fs = { mkdir: async () => {}, mkdtemp: async () => '/tmp/factory-worktree' };
-  const result = await runWorker(exec, { task: 'fix', cwd: '/repo', env: {}, fs, worktreeRoot: '/tmp' });
+  const result = await runWorker(exec, { task: 'fix', cwd: '/repo', fs, worktreeRoot: '/tmp' });
   assert.equal(result.ok, false); assert.equal(result.worktree, '/tmp/factory-worktree');
-  assert.deepEqual(calls, ['git', 'git', 'codex']);
+  assert.deepEqual(calls, ['git', 'git', 'pnpm', 'codex']);
 });
 
 test('failed worktree creation never starts a worker', async () => {
   let count = 0;
   const exec = async () => ({ code: ++count === 1 ? 0 : 1, stderr: 'git error' });
   const fs = { mkdir: async () => {}, mkdtemp: async () => '/tmp/factory-worktree' };
-  const result = await runWorker(exec, { task: 'fix', cwd: '/repo', env: {}, fs, worktreeRoot: '/tmp' });
+  const result = await runWorker(exec, { task: 'fix', cwd: '/repo', fs, worktreeRoot: '/tmp' });
   assert.equal(result.ok, false); assert.equal(count, 2);
 });
 
@@ -95,8 +95,7 @@ test('healthy included Go capacity dispatches DeepSeek in the worktree', async (
     } }) };
   };
   const fs = { mkdir: async () => {}, mkdtemp: async () => '/tmp/factory-worktree' };
-  const env = { FACTORY_GO_INCLUDED_ONLY: '1' };
-  const result = await runWorker(exec, { task: 'fix', cwd: '/repo', env, fs, worktreeRoot: '/tmp', fetchUsage: response(okMeters) });
+  const result = await runWorker(exec, { task: 'fix', cwd: '/repo', fs, worktreeRoot: '/tmp', fetchUsage: response(okMeters) });
   assert.equal(result.provider, 'opencode-go');
   assert.match(result.text, /model: opencode-go\/deepseek-v4\.1-flash/);
   assert.equal(call.cmd, 'pi');

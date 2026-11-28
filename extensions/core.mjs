@@ -141,8 +141,8 @@ async function invoke(exec, cmd, args, options, meta = {}) {
   }
 }
 
-export async function selectWorker({ env = process.env, fetchUsage = fetch, exec, signal } = {}) {
-  if (env.FACTORY_GO_INCLUDED_ONLY !== '1' || !exec) return { provider: 'codex', model: 'gpt-6-luna', reason: 'Included-only billing confirmation or Console unavailable.' };
+export async function selectWorker({ fetchUsage = fetch, exec, signal } = {}) {
+  if (!exec) return { provider: 'codex', model: 'gpt-6-luna', reason: 'OpenCode Console is unavailable.' };
   try {
     const tokenResult = await exec('pnpm', ['dlx', '@opencode/console', 'token', '--json'], { timeout: 30000, signal });
     if (tokenResult.code !== 0 || tokenResult.killed) throw new Error('Console token unavailable.');
@@ -152,13 +152,13 @@ export async function selectWorker({ env = process.env, fetchUsage = fetch, exec
     if (!r.ok) throw new Error('Usage endpoint failed.');
     const usage = (await r.json()).usage;
     if (!['rolling', 'weekly', 'monthly'].every(k => usage?.[k]?.status === 'ok' && Number.isFinite(usage[k].percent) && usage[k].percent >= 0 && usage[k].percent < 100)) throw new Error('Go capacity unavailable or unknown.');
-    return { provider: 'opencode-go', model: 'opencode-go/deepseek-v4.1-flash', reason: 'Included-only billing confirmed and all Go meters available.' };
+    return { provider: 'opencode-go', model: 'opencode-go/deepseek-v4.1-flash', reason: 'OpenCode Console connected and Go allowance available at dispatch.' };
   } catch {
     return { provider: 'codex', model: 'gpt-6-luna', reason: 'Go usage unavailable or exhausted.' };
   }
 }
 
-export async function runWorker(exec, { task, cwd, signal, base = 'HEAD', worktree: existing, env = process.env, fetchUsage = fetch, worktreeRoot = join(homedir(), '.pi-coding-factory', 'worktrees'), fs = { mkdir, mkdtemp } }) {
+export async function runWorker(exec, { task, cwd, signal, base = 'HEAD', worktree: existing, fetchUsage = fetch, worktreeRoot = join(homedir(), '.pi-coding-factory', 'worktrees'), fs = { mkdir, mkdtemp } }) {
   if (!validTask(task)) return { ok: false, text: 'A task between 1 and 8000 characters is required.' };
   const root = await invoke(exec, 'git', ['rev-parse', '--show-toplevel'], { cwd, signal, timeout: 10000 });
   if (!root.ok) return { ok: false, text: 'A Git repository is required. ' + root.text };
@@ -173,7 +173,7 @@ export async function runWorker(exec, { task, cwd, signal, base = 'HEAD', worktr
     const add = await invoke(exec, 'git', ['worktree', 'add', '--detach', worktree, base], { cwd, signal, timeout: 60000 });
     if (!add.ok) return { ok: false, worktree, text: `Could not create worktree: ${add.text}` };
   }
-  const selected = await selectWorker({ env, fetchUsage, exec, signal });
+  const selected = await selectWorker({ fetchUsage, exec, signal });
   const prompt = `Implement the bounded task below in this worktree. Read AGENTS.md and relevant skills. Preserve unrelated files. Do not deploy, push, modify account-connected services, or access private records. Run relevant checks. Report changed files, tests, errors, and unresolved work. Do not commit unless requested.\n\n${task}`;
   const skillArgs = [];
   if (selected.provider === 'opencode-go') {

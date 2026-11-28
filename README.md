@@ -12,9 +12,9 @@ pi install git:github.com/utkarsh348/pi-coding-factory
 pi install npm:pi-web-search
 ```
 
-If Extra Usage is disabled on your Go account, start Pi with `FACTORY_GO_INCLUDED_ONLY=1 pi`. That setting tells the factory to check the account's rolling, weekly, and monthly meters before dispatching. It does not change the account's billing settings. The factory asks Console for a short-lived token to read the meters and uses the Pi Console connection for the worker. Luna handles implementation when the gate fails.
+Start Pi with `pi`. The factory uses a short-lived Console token to check the rolling, weekly, and monthly Go meters before each dispatch. It sends code work to DeepSeek when all three show available allowance and uses Codex Luna if the connection or allowance is unavailable. Keep Extra Usage off on the OpenCode Go page if you want OpenCode to block requests that exceed your allowance during a run.
 
-Install a specific revision with `pi install git:github.com/utkarsh348/pi-coding-factory@COMMIT`. To upgrade or roll back an existing pin, replace the package entry with the desired revision and restart Pi.
+Install a specific revision with `pi install git:github.com/utkarsh348/pi-coding-factory@FULL_COMMIT_SHA`. To upgrade or roll back an existing pin, replace the package entry with the desired revision and restart Pi.
 
 ## Run a batch
 
