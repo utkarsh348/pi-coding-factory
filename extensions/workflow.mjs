@@ -15,7 +15,7 @@ const planSchema = object({ tasks: array(object({
 })) });
 const reviewSchema = object({ verdict: { type: 'string', enum: ['approve', 'repair'] }, findings: array(string) });
 
-const safePath = path => typeof path === 'string' && path.length > 0
+export const safePath = path => typeof path === 'string' && path.length > 0
   && !/[\\\x00-\x1f]/.test(path) && !isAbsolute(path)
   && path.split('/').every(part => part && part !== '.' && part !== '..'
     && !/^(\.factory\.json|\.git|\.env.*|\.vercel|data|node_modules)$/i.test(part));
@@ -45,15 +45,15 @@ export function parseCommand(input) {
   return { action, ...options, limit };
 }
 
-async function command(exec, cwd, signal, name, args, timeout = 30000) {
+export async function command(exec, cwd, signal, name, args, timeout = 30000) {
   const r = await exec(name, args, { cwd, signal, timeout });
   if (r.code !== 0 || r.killed) throw Error(`${name} ${args[0]} failed or was interrupted.`);
   return r.stdout;
 }
 
 const decode = text => JSON.parse(text.trim().replace(/^\x60\x60\x60(?:json)?\s*([\s\S]*?)\s*\x60\x60\x60$/i, '$1'));
-const overlaps = (a, b) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
-const pathsOf = text => text.split('\0').filter(Boolean);
+export const overlaps = (a, b) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
+export const pathsOf = text => text.split('\0').filter(Boolean);
 
 export function validatePlan(value, source) {
   if (!Array.isArray(value?.tasks) || value.tasks.length > 20) throw Error('Terra returned an invalid task list.');
@@ -109,7 +109,7 @@ async function discover(exec, cwd, signal, options) {
   return { repo, issues: open, markdown };
 }
 
-async function loadChecks(cwd) {
+export async function loadChecks(cwd) {
   let data;
   try { data = JSON.parse(await readFile(join(cwd, '.factory.json'), 'utf8')); }
   catch (e) {
@@ -138,7 +138,7 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
       command(exec, root, signal, 'codex', ['mcp', 'list']),
     ]);
     return [
-      'Factory 0.2.0',
+      'Factory 0.3.0',
       routes[0].value?.reason ?? 'Worker readiness unavailable.',
       'GitHub repository access: ' + (routes[1].status === 'fulfilled' ? 'ready' : 'unavailable'),
       'pi-web-search package: ' + (routes[2].value?.includes('npm:pi-web-search') ? 'listed; live search needs a supported model' : 'not listed'),

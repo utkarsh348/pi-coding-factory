@@ -50,20 +50,24 @@ export function execute(command, args, { cwd, signal, timeout = TIMEOUT, onLine 
   });
 }
 
-export function agentEvents(kind) {
+export function agentEvents(kind, activity = () => {}) {
   const mcpCalls = [];
-  let answer = '', completed = false, failure = '', phase = 'startup', observedModel;
+  let answer = '', completed = false, failure = '', phase = 'startup', observedModel, quota = false;
   return {
     line(line) {
       let e;
       try { e = JSON.parse(line); } catch { return; }
       if (kind === 'pi') {
+        if (e.type === 'tool_execution_start') activity(`Worker started ${e.toolName}`);
+        if (e.type === 'tool_execution_end') activity(`Worker ${e.toolName} ${e.isError ? 'failed' : 'finished'}`);
         if (e.type === 'message_end' && e.message?.role === 'assistant') {
           const m = e.message;
           observedModel = m.provider + '/' + m.model;
           phase = m.stopReason;
           completed = m.stopReason === 'stop';
           failure = ['error', 'aborted'].includes(m.stopReason) ? 'Pi reported ' + m.stopReason : '';
+          quota = m.stopReason === 'error' && /(?:insufficient_quota|quota.{0,40}(?:exceeded|exhausted)|(?:usage|spending|weekly|monthly|rolling) limit.{0,40}(?:reached|exceeded))/i.test(m.errorMessage ?? '');
+          if (quota) failure = 'Pi reported exhausted provider allowance';
           answer = (m.content ?? []).filter(x => x.type === 'text').map(x => x.text).join('\n');
         }
         if (e.type === 'agent_settled' && e.aborted) failure = 'Pi aborted';
@@ -78,23 +82,46 @@ export function agentEvents(kind) {
         phase = e.type;
       }
     },
-    result() { return { answer, completed, failure, phase, observedModel, mcpCalls }; },
+    result() { return { answer, completed, failure, phase, observedModel, mcpCalls, quota }; },
   };
 }
 
 async function runAgent(exec, cmd, args, options, meta) {
-  const events = agentEvents(cmd);
+  const events = agentEvents(cmd, meta.activity);
   try {
     const result = await exec(cmd, args, { ...options, onLine: events.line });
     // Injected process adapters may return captured output instead of streaming it.
     for (const line of (result.stdout ?? '').split('\n')) if (line) events.line(line);
-    const { answer, completed, failure, phase, observedModel, mcpCalls } = events.result();
+    const { answer, completed, failure, phase, observedModel, mcpCalls, quota } = events.result();
     const ok = result.code === 0 && !result.killed && completed && !failure
       && Boolean(answer?.trim()) && (cmd !== 'pi' || observedModel === meta.model);
-    return { ...meta, ok, answer: ok ? answer : '', exitCode: result.code, observedModel, mcpCalls,
+    return { ...meta, ok, quota, answer: ok ? answer : '', exitCode: result.code, observedModel, mcpCalls,
       text: ok ? answer.slice(-MAX_OUTPUT) : `Worker failed at ${phase} (exit ${result.code}${result.killed ? ', stopped or timed out' : ''}). ${failure}` };
   } catch {
     return { ...meta, ok: false, text: `Could not start ${cmd}.` };
+  }
+}
+
+export const TERRA = 'gpt-6.1-terra';
+export const LUNA = 'openai-codex/gpt-6-luna';
+
+export async function runPiWorker(exec, { route, handoff, worktree, runDir, signal, activity }) {
+  const providerArgs = route.provider === 'opencode-go'
+    ? ['--extension', join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'),
+      'opencode-console', 'cli', 'pi-extension.js')]
+    : [];
+  const prompt = join(runDir, 'handoff.md');
+  await writeFile(prompt, handoff, { mode: 0o600 });
+  try {
+    return await runAgent(exec, 'pi', [
+      '--no-session', '--no-extensions', '--no-mcp', '--no-approve',
+      ...providerArgs,
+      '--tools', 'read,edit,write,bash', '--mode', 'json',
+      '--model', route.model, '-p', '--', '@' + prompt,
+      'Implement the task in the attached handoff. Read project instructions. Preserve unrelated files. Verify your work. Report edits and check results. Leave publishing and commits to the parent.',
+    ], { cwd: worktree, signal, timeout: TIMEOUT }, { ...route, activity });
+  } finally {
+    await rm(prompt, { force: true });
   }
 }
 

@@ -2,14 +2,22 @@ import { Type } from '@earendil-works/pi-ai';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { execute, runCodex, runWorker } from './core.mjs';
 
+import { installPlanMode } from './plan-mode.ts';
+
 import { factory } from './workflow.mjs';
 
 export default function (pi: ExtensionAPI) {
+  const planMode = installPlanMode(pi);
   const exec = execute;
   let active: AbortController | undefined;
   pi.registerCommand('factory-cancel', {
     description: 'Cancel the active factory run',
     async handler(_args, ctx) {
+      if (planMode.canCancel()) {
+        await planMode.cancel();
+        ctx.ui.notify('Cancelling factory run.');
+        return;
+      }
       active?.abort();
       ctx.ui.notify(active ? 'Cancelling factory run.' : 'No active factory run.');
     },
@@ -17,6 +25,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('factory', {
     description: 'Inspect, plan, or run coding factory tasks',
     async handler(args, ctx) {
+      if (planMode.active()) {
+        ctx.ui.notify('Exit plan mode before using the batch factory command.', 'warning');
+        return;
+      }
       if (active || !ctx.isIdle()) {
         ctx.ui.notify('Wait for Pi to be idle before starting the factory.', 'warning');
         return;
