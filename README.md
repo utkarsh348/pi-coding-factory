@@ -1,45 +1,50 @@
-# Pi coding factory
+# Pi Coding Factory
 
-A small Pi package for planning with Codex Terra, implementing bounded tasks in Git worktrees, and investigating integrations with Codex Luna.
-It uses existing Codex and OpenCode credentials. It does not store credentials.
+Plan, build, review, and publish a change from Pi. Terra plans and reviews. A worker implements and repairs in a separate Git worktree.
 
-## Install
+## Setup
 
-Install Node.js 22.19 or newer, Git, [Pi](https://github.com/earendil-works/pi), [Codex CLI](https://developers.openai.com/codex/cli/), and [OpenCode](https://opencode.ai/). Sign in to the providers you intend to use. Check the exact model IDs available in your accounts.
-
-```sh
-pi install git:github.com/utkarsh348/pi-coding-factory
-```
-
-Start Pi in a trusted Git repository. Ask it to use the `coding-factory` skill. Pi discovers project `.agents/skills` and shared `~/.agents/skills` separately. This package does not copy or install private skills.
-
-## Example
-
-Ask Pi: “Use coding-factory to plan issue 42, then implement the accepted fix.”
-Pi can call `coding_factory_codex` with `plan`, then `coding_factory_implement` with a bounded task. The worker creates a detached worktree from the current commit and returns its path. Inspect `git -C <worktree> status --short`, the diff, untracked files, and tests before applying changes. Uncommitted changes in the original checkout are not included.
-
-`coding_factory_codex` with `integration` starts a read-only Luna investigation. Configure the required MCP servers separately in Codex, and verify their permissions in that session. Planning uses `gpt-6.1-terra`; integration and fallback implementation use `gpt-6-luna`. If a model is not available, the tool reports failure; change the package configuration for your account rather than assuming another model ran.
-
-## OpenCode Go
-
-The default implementation worker is Codex Luna. To use DeepSeek through Go, connect Pi with `npx @opencode/console setup pi`. The worker uses that connection; no separate API key is required. Disable Extra Usage in OpenCode's account settings, then set `FACTORY_GO_INCLUDED_ONLY=1` before starting Pi. This variable is your explicit statement that Extra Usage is disabled; the package cannot verify that setting.
-
-The factory obtains a short-lived Console token and checks Go's rolling, weekly, and monthly usage meters before dispatch. It runs the worker through Pi so the Console extension supplies its connection. The token is not stored or included in the worker prompt. It uses `opencode-go/deepseek-v4.1-flash` only when all meters are available and below their limits. Otherwise it selects Codex Luna. The model alias does not prove a specific serving revision. A running task can exhaust its allowance, so the account-level Extra Usage setting matters throughout the run.
-
-## Search and skills
-
-Pi can load a separately installed search extension, such as `pi-exa-search`. That extension requires an Exa API key and its provider's usage terms apply. This package does not install third-party search software or send queries itself. Pi's normal project and shared skill discovery exposes your design, review, and code quality skills; verify their compatibility with the installed harness.
-
-## Boundaries
-
-The factory does not merge, push, deploy, or clean up a worker's worktree. A worktree separates checkouts; it is not a security sandbox. The worker prompt restricts scope, but does not enforce file or network isolation. Codex's read-only sandbox covers local file writes, not necessarily remote MCP mutations. Review account permissions and approve remote actions under your own rules. Treat model output as untrusted, and never include secrets or private chat exports in task prompts.
-
-No automatic retry occurs after a worker starts. An interrupted or failed task may have changed its worktree; inspect it before reassignment. Worktrees are kept in `~/.pi-coding-factory/worktrees`. Remove them explicitly with `git worktree remove` after review.
-
-## Verify
+Use Node.js 22.19+, Git, and Pi 1.7+. Sign in to OpenAI Codex with Pi's `/login`, then install the factory.
 
 ```sh
-node --test tests/*.test.mjs
+pi install /absolute/path/to/pi-coding-factory
 ```
 
-The tests exercise routing, failure handling, command arguments, and worktree isolation using stub workers. They do not prove that your subscriptions, live MCP services, or model providers are available.
+To use OpenCode Go, install pnpm and run `npx @opencode/console setup pi`. The factory uses DeepSeek when all three Go meters show available allowance and falls back to Codex Luna when Go is unavailable.
+
+Commit a `.factory.json` with your project's verification commands. Commands use argument arrays. Add a `setup` array for any commands the worktrees need before checks.
+
+```json
+{ "checks": [["npm", "test"]] }
+```
+
+## Plan from the Pi prompt
+
+Type a request directly in the prompt line. Batch commands require a signed-in Codex CLI.
+
+```text
+/factory Add a dry-run option and test its output.
+/factory plan Add a dry-run option and test its output.
+/factory run --prompt "Add a dry-run option and test its output."
+```
+
+The first two commands preview a plan. The third plans again and executes. To discuss and revise a plan in the same conversation, press **Ctrl+Alt+P**, describe the change, then type **execute the plan** when Terra has recorded it. Press the shortcut again to leave plan mode.
+
+## Other commands
+
+| Command | Purpose |
+| --- | --- |
+| `/factory plan --plan docs/feature.md` | Preview a batch from Markdown. Use `run` to execute it. |
+| `/factory run --issues 12,14` | Run from GitHub issues. Use `--label ready --limit 5` to select by label. GitHub selection requires a signed-in `gh`. |
+| `/factory list --label ready` | List open issues. |
+| `/factory verify --service vercel --target "my-project, feature branch, Preview"` | Probe Vercel or Supabase through the configured Codex MCP connection. |
+| `/factory doctor` | Check access and routing. |
+| `/factory-cancel` | Stop an active run. |
+
+## What execution does
+
+Run on a named feature branch with an `origin` remote. The factory allows up to **five repair rounds**, each followed by review. After approval and passing checks, it pushes to the original feature branch on `origin`. Your starting checkout stays intact.
+
+Run reports and retained worktrees are under `~/.pi-coding-factory/runs/`. Batch reports include checks, model usage, and publication status. Worktrees share Git configuration and system access, so use trusted projects and commands.
+
+To verify changes to the factory, run `npm test` and `git diff --check`.

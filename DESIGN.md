@@ -1,34 +1,14 @@
 # Factory design
 
-## Ordered design
+1. `extensions/core.mjs` selects the provider and runs the child process. It checks included Go capacity and uses the existing Pi Console connection. It consumes assistant completion events and keeps model output separate from process status. A timeout or cancellation terminates the child process group on Unix.
+2. `extensions/workflow.mjs` resolves the issue source, validates Terra's plan, and tracks each task. It writes local summaries atomically. Each task has an explicit issue reference, file scope, acceptance criteria, dependencies, and indices into the project's check list.
+3. `extensions/index.ts` registers Pi commands and standalone tools. The command owns its cancellation controller. The workflow receives the controller's signal and retains the path to each worktree.
+4. `tests/` exercises the process protocol and Git workflow. The fixture uses a real local remote so the tests can detect unsafe integration and publication.
 
-```text
-extensions/core.mjs
-  validTask(task) -> boolean
-  selectWorker(environment, usage client) -> provider, model, reason
-  runCodex(exec, task, role, cwd) -> result
-  runWorker(exec, task, cwd) -> result and retained worktree
-extensions/index.ts
-  Registers coding_factory_codex and coding_factory_implement with Pi.
-skills/coding-factory/SKILL.md
-  Guides the coordinator through planning, delegation, and review.
-tests/core.test.mjs
-  Checks routing, failures, and worktree isolation.
-```
+A task moves from planned to implementing, reviewing, and integrating. Terra can request up to two repair rounds. Each repair starts from the same task worktree. Failed or interrupted tasks keep their worktrees. Dependents start only after successful integration.
 
-Pi owns the interactive session. Each worker owns its separate process and worktree. The parent repository retains its current checkout and uncommitted state. Each invocation creates a unique detached worktree from HEAD. The worktree remains available after success, failure, or timeout. No automatic retry or integration occurs. No database or persistent task ledger is used.
+The run holds one separate integration checkout. Up to two workers can prepare disjoint changes concurrently. The factory stages only allowed paths and reviews a diff against the task base. The integration step applies that same diff, runs required checks, and checks the committed tree and parent. Only the integration step can publish. The starting remote commit must be an ancestor of the result, and an explicit lease guards against branch movement between start and publication.
 
-The Go selector requires an explicit included-only billing assertion, a key, and healthy rolling, weekly, and monthly meters. It selects Luna if evidence is missing or a meter is exhausted. Once a worker starts, failure does not trigger another worker. This prevents a second worker from overwriting a partial result. Git worktrees do not enforce filesystem or network access.
+An integration probe uses Codex Luna. An observed successful MCP call proves access to that tool. The report states separately whether the returned metadata identifies the requested target. Hosted writes require an operation and a tool that supports it.
 
-## Behavior and evidence
-
-| Behavior | Verification |
-| --- | --- |
-| Select DeepSeek only with included-only confirmation and healthy Go meters. | Test healthy, exhausted, missing, and unavailable meters. |
-| Send bounded planning and integration tasks to Codex. | Test model selection, argument handling, invalid input, and process failure. |
-| Keep implementation separate from the original checkout. | Test a real Git worktree with a dirty original checkout and a stub worker. |
-| Preserve partial work after failures. | Test failed worker and failed worktree creation without retries. |
-| Load the package in Pi. | Install it into an isolated Pi configuration and inspect registered tools and skill. |
-| Run an implementation task. | Run a real Codex Luna worker against a disposable repository. |
-
-Live Go requests require a configured account and confirmed billing settings. MCP access depends on the user's Codex session. The automated tests use stubs for these boundaries.
+The package uses local JSON files for run evidence. It does not store credentials or raw prompts. Worktrees isolate Git state. The caller supplies a trusted repository and trusted setup and check commands.
