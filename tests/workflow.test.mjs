@@ -45,7 +45,8 @@ test('noninteractive child receives EOF, and a running child can be cancelled', 
   assert.equal(timed.killed, true);
 });
 
-for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves', 'destination moves', 'multiple push URLs']) {
+for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
+  'destination moves', 'multiple push URLs', 'metered worker failure']) {
   test(`workflow publication: ${mode}`, async () => {
     const dir = await mkdtemp(join(tmpdir(), 'factory-workflow-test-'));
     const repo = join(dir, 'repo'), remote = join(dir, 'remote'), runsRoot = join(dir, 'runs');
@@ -107,6 +108,11 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves', 'd
         async runWorker(_exec, { base: workerBase, worktree, task }) {
           const { files, findings } = JSON.parse(task);
           started.push(files[0]);
+          if (mode === 'metered worker failure') {
+            return { ok: false, worktree, model: 'fixture', usage: {
+              source: 'codex-json', sessionId: 'failed-fixture', records: [{ input_tokens: 11, output_tokens: 0 }],
+            } };
+          }
           if (findings) {
             repairs++;
             assert.ok(worktree);
@@ -159,6 +165,13 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves', 'd
         else assert.equal(await git(remote, 'log', '-1', '--format=%s', 'feature'), 'remote advanced');
         if (['destination moves', 'multiple push URLs'].includes(mode)) {
           assert.equal(await git(otherRemote, 'rev-parse', 'feature'), base);
+        }
+        if (mode === 'metered worker failure') {
+          const summary = JSON.parse(await readFile(join(runsRoot, (await readdir(runsRoot))[0], 'summary.json'), 'utf8'));
+          assert.equal(summary.attempts.length, 2);
+          assert.equal(summary.attempts[1].outcome, 'failed');
+          assert.deepEqual(summary.attempts[1].usage.records, [{ input_tokens: 11, output_tokens: 0 }]);
+          assert.equal(reviews, 0);
         }
       }
     } finally {

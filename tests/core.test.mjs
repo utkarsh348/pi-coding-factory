@@ -23,6 +23,10 @@ test('Go uses the signed-in Console by default and falls back when capacity cann
   assert.equal(blocked.provider, 'codex');
   assert.equal(blocked.meterStatus, 'exhausted');
   assert.equal(blocked.meters.weekly.percent, 100);
+  exhausted.usage.weekly.status = 'rate-limited';
+  const limited = await selectWorker({ exec: consoleToken, fetchUsage: response(exhausted) });
+  assert.equal(limited.meterStatus, 'exhausted');
+  assert.equal(limited.meters.weekly.status, 'rate-limited');
   assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: async () => { throw Error('offline'); } })).meterStatus, 'unknown');
   assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: response({ usage: {} }) })).provider, 'codex');
   assert.equal((await selectWorker({ exec: async () => ({ code: 1, stderr: 'secret' }), fetchUsage: response(okMeters) })).provider, 'codex');

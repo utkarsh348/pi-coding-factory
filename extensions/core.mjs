@@ -224,10 +224,11 @@ export async function selectWorker({ fetchUsage = fetch, exec, signal } = {}) {
     const windows = ['rolling', 'weekly', 'monthly'];
     const meters = Object.fromEntries(windows.flatMap(key => {
       const meter = usage?.[key];
-      return meter?.status === 'ok' && Number.isFinite(meter.percent) && meter.percent >= 0
-        ? [[key, { percent: meter.percent }]] : [];
+      return ['ok', 'rate-limited'].includes(meter?.status)
+        && Number.isFinite(meter.percent) && meter.percent >= 0 && meter.percent <= 100
+        ? [[key, { percent: meter.percent, status: meter.status }]] : [];
     }));
-    if (Object.values(meters).some(meter => meter.percent >= 100)) {
+    if (Object.values(meters).some(meter => meter.status === 'rate-limited' || meter.percent === 100)) {
       return fallback('exhausted', 'An OpenCode Go meter reached its limit.', meters);
     }
     if (!windows.every(key => meters[key])) {
