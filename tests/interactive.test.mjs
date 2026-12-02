@@ -59,6 +59,30 @@ test('Pi error events distinguish quota exhaustion from generic rate limits', as
   }
 });
 
+test('real Pi stdout survives malformed content and retains only final token counts', async t => {
+  const runDir = await mkdtemp(join(tmpdir(), 'factory-pi-stream-'));
+  t.after(() => rm(runDir, { recursive: true, force: true }));
+  const message = {
+    role: 'assistant', provider: 'openai-codex', model: 'gpt-6-luna', stopReason: 'stop',
+  };
+  const run = content => {
+    const records = [
+      { type: 'message_update', usage: { input: 8 } },
+      { type: 'message_end', message: {
+        ...message, content, usage: { input: 12, output: 4, cacheRead: 0, cost: { total: 10 } },
+      } },
+    ];
+    const stdout = records.map(x => JSON.stringify(x)).join('\n');
+    return runPiWorker((_cmd, _args, opts) =>
+      execute(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', stdout], opts),
+    { route: { model: LUNA }, runDir, worktree: runDir, handoff: 'Sample' });
+  };
+  assert.equal((await run({})).ok, false);
+  const result = await run([null, { type: 'text', text: 'Done' }]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.usage.records, [{ model: LUNA, input: 12, output: 4, cacheRead: 0 }]);
+});
+
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'factory-interactive-'));
   const repo = join(dir, 'repo');

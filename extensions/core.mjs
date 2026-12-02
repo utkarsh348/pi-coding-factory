@@ -50,66 +50,99 @@ export function execute(command, args, { cwd, signal, timeout = TIMEOUT, onLine 
   });
 }
 
+const tokenFields = {
+  pi: ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens'],
+  codex: ['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
+    'output_tokens', 'reasoning_output_tokens', 'total_tokens'],
+};
+
+function tokenCounts(usage, kind) {
+  return Object.fromEntries(tokenFields[kind].flatMap(key =>
+    Number.isSafeInteger(usage?.[key]) && usage[key] >= 0 ? [[key, usage[key]]] : []));
+}
+
 export function agentEvents(kind, activity = () => {}) {
   const mcpCalls = [];
+  const usage = { source: kind + '-json', records: [] };
+  const recordUsage = (value, details = {}) => {
+    const counts = tokenCounts(value, kind);
+    if (Object.keys(counts).length) usage.records.push({ ...counts, ...details });
+  };
   let answer = '', completed = false, failure = '', phase = 'startup', observedModel, quota = false;
   return {
     line(line) {
       let e;
       try { e = JSON.parse(line); } catch { return; }
+      if (typeof e?.type !== 'string') return;
       if (kind === 'pi') {
         if (e.type === 'tool_execution_start') activity(`Worker started ${e.toolName}`);
         if (e.type === 'tool_execution_end') activity(`Worker ${e.toolName} ${e.isError ? 'failed' : 'finished'}`);
         if (e.type === 'message_end' && e.message?.role === 'assistant') {
           const m = e.message;
-          observedModel = m.provider + '/' + m.model;
+          observedModel = typeof m.provider === 'string' && typeof m.model === 'string'
+            ? m.provider + '/' + m.model : undefined;
           phase = m.stopReason;
-          completed = m.stopReason === 'stop';
+          completed = m.stopReason === 'stop' && Array.isArray(m.content);
           failure = ['error', 'aborted'].includes(m.stopReason) ? 'Pi reported ' + m.stopReason : '';
           quota = m.stopReason === 'error' && /(?:insufficient_quota|quota.{0,40}(?:exceeded|exhausted)|(?:usage|spending|weekly|monthly|rolling) limit.{0,40}(?:reached|exceeded))/i.test(m.errorMessage ?? '');
           if (quota) failure = 'Pi reported exhausted provider allowance';
-          answer = (m.content ?? []).filter(x => x.type === 'text').map(x => x.text).join('\n');
+          answer = Array.isArray(m.content) ? m.content
+            .filter(x => x?.type === 'text' && typeof x.text === 'string').map(x => x.text).join('\n') : '';
+          recordUsage(m.usage, { model: observedModel });
         }
         if (e.type === 'agent_settled' && e.aborted) failure = 'Pi aborted';
       } else {
-        if (e.type === 'item.completed' && e.item?.type === 'agent_message') answer = e.item.text;
+        if (e.type === 'thread.started' && typeof e.thread_id === 'string') usage.sessionId = e.thread_id;
+        if (e.type === 'item.completed' && e.item?.type === 'agent_message') {
+          answer = typeof e.item.text === 'string' ? e.item.text : '';
+        }
         if (e.type === 'item.completed' && e.item?.type === 'mcp_tool_call') {
           const { server, tool, status, error, result } = e.item;
-          mcpCalls.push({ server, tool, ok: status === 'completed' && !error && !result?.isError && !result?.is_error });
+          if (typeof server === 'string' && typeof tool === 'string') {
+            mcpCalls.push({ server, tool, ok: status === 'completed' && !error && !result?.isError && !result?.is_error });
+          }
         }
-        if (e.type === 'turn.completed') completed = true;
+        if (e.type === 'turn.completed') {
+          completed = true;
+          recordUsage(e.usage);
+        }
         if (e.type === 'turn.failed') failure = 'Codex turn failed';
         phase = e.type;
       }
     },
-    result() { return { answer, completed, failure, phase, observedModel, mcpCalls, quota }; },
+    result() { return { answer, completed, failure, phase, observedModel, mcpCalls, quota, usage }; },
   };
 }
 
 async function runAgent(exec, cmd, args, options, meta) {
   const events = agentEvents(cmd, meta.activity);
+  let streamed = false;
   try {
-    const result = await exec(cmd, args, { ...options, onLine: events.line });
+    const result = await exec(cmd, args, { ...options, onLine(line) {
+      streamed = true;
+      events.line(line);
+    } });
     // Injected process adapters may return captured output instead of streaming it.
-    for (const line of (result.stdout ?? '').split('\n')) if (line) events.line(line);
-    const { answer, completed, failure, phase, observedModel, mcpCalls, quota } = events.result();
+    if (!streamed) for (const line of (result.stdout ?? '').split('\n')) if (line) events.line(line);
+    const { answer, completed, failure, phase, observedModel, mcpCalls, quota, usage } = events.result();
     const ok = result.code === 0 && !result.killed && completed && !failure
       && Boolean(answer?.trim()) && (cmd !== 'pi' || observedModel === meta.model);
-    return { ...meta, ok, quota, answer: ok ? answer : '', exitCode: result.code, observedModel, mcpCalls,
+    return { ...meta, ok, quota, answer: ok ? answer : '', exitCode: result.code, observedModel, mcpCalls, usage,
       text: ok ? answer.slice(-MAX_OUTPUT) : `Worker failed at ${phase} (exit ${result.code}${result.killed ? ', stopped or timed out' : ''}). ${failure}` };
   } catch {
-    return { ...meta, ok: false, text: `Could not start ${cmd}.` };
+    const { observedModel, usage } = events.result();
+    return { ...meta, ok: false, observedModel, usage, text: `Could not start ${cmd}.` };
   }
 }
 
 export const TERRA = 'gpt-6.1-terra';
 export const LUNA = 'openai-codex/gpt-6-luna';
 
+const goExtensionArgs = () => ['--extension', join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'),
+  'opencode-console', 'cli', 'pi-extension.js')];
+
 export async function runPiWorker(exec, { route, handoff, worktree, runDir, signal, activity }) {
-  const providerArgs = route.provider === 'opencode-go'
-    ? ['--extension', join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'),
-      'opencode-console', 'cli', 'pi-extension.js')]
-    : [];
+  const providerArgs = route.provider === 'opencode-go' ? goExtensionArgs() : [];
   const prompt = join(runDir, 'handoff.md');
   await writeFile(prompt, handoff, { mode: 0o600 });
   try {
@@ -169,19 +202,41 @@ async function invoke(exec, cmd, args, options, meta = {}) {
 }
 
 export async function selectWorker({ fetchUsage = fetch, exec, signal } = {}) {
-  if (!exec) return { provider: 'codex', model: 'gpt-6-luna', reason: 'OpenCode Console is unavailable.' };
+  const fallback = (meterStatus, reason, meters = {}) => ({
+    provider: 'codex', model: 'gpt-6-luna', meterStatus, reason, meters, checkedAt: new Date().toISOString(),
+  });
+  let token;
   try {
     const tokenResult = await exec('pnpm', ['dlx', '@opencode/console', 'token', '--json'], { timeout: 30000, signal });
     if (tokenResult.code !== 0 || tokenResult.killed) throw new Error('Console token unavailable.');
-    const token = JSON.parse(tokenResult.stdout).access_token;
+    token = JSON.parse(tokenResult.stdout).access_token;
     if (typeof token !== 'string' || !token) throw new Error('Console token unavailable.');
+  } catch {
+    return fallback('credentials-unavailable', 'OpenCode Console credentials could not be read.');
+  }
+  try {
     const r = await fetchUsage('https://opencode.ai/inference/go/v1/usage', { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.any([AbortSignal.timeout(10000), ...(signal ? [signal] : [])]) });
+    if (r.status === 401 || r.status === 403) {
+      return fallback('credentials-unavailable', 'OpenCode Console authentication failed.');
+    }
     if (!r.ok) throw new Error('Usage endpoint failed.');
     const usage = (await r.json()).usage;
-    if (!['rolling', 'weekly', 'monthly'].every(k => usage?.[k]?.status === 'ok' && Number.isFinite(usage[k].percent) && usage[k].percent >= 0 && usage[k].percent < 100)) throw new Error('Go capacity unavailable or unknown.');
-    return { provider: 'opencode-go', model: 'opencode-go/deepseek-v4.1-flash', reason: 'OpenCode Console connected and Go allowance available at dispatch.' };
+    const windows = ['rolling', 'weekly', 'monthly'];
+    const meters = Object.fromEntries(windows.flatMap(key => {
+      const meter = usage?.[key];
+      return meter?.status === 'ok' && Number.isFinite(meter.percent) && meter.percent >= 0
+        ? [[key, { percent: meter.percent }]] : [];
+    }));
+    if (Object.values(meters).some(meter => meter.percent >= 100)) {
+      return fallback('exhausted', 'An OpenCode Go meter reached its limit.', meters);
+    }
+    if (!windows.every(key => meters[key])) {
+      return fallback('unknown', 'One or more OpenCode Go meter readings are unavailable.', meters);
+    }
+    return { provider: 'opencode-go', model: 'opencode-go/deepseek-v4.1-flash', meters,
+      meterStatus: 'available', checkedAt: new Date().toISOString(), reason: 'OpenCode Go allowance available at dispatch.' };
   } catch {
-    return { provider: 'codex', model: 'gpt-6-luna', reason: 'Go usage unavailable or exhausted.' };
+    return fallback('unknown', 'OpenCode Go meter lookup failed.');
   }
 }
 
@@ -215,7 +270,8 @@ export async function runWorker(exec, { task, cwd, signal, base = 'HEAD', worktr
     }
   }
   const args = selected.provider === 'opencode-go'
-    ? ['--no-session', '--no-mcp', '--no-approve', '--tools', 'read,edit,write,bash', '--mode', 'json', '--model', selected.model, ...skillArgs, '-p', '--', prompt]
+    ? ['--no-session', '--no-extensions', '--no-mcp', '--no-approve', ...goExtensionArgs(),
+      '--tools', 'read,edit,write,bash', '--mode', 'json', '--model', selected.model, ...skillArgs, '-p', '--', prompt]
     : ['exec', '-m', selected.model, '--json', '-s', 'workspace-write', '-C', worktree, '--', prompt];
   const result = await runAgent(exec, selected.provider === 'opencode-go' ? 'pi' : 'codex', args, { cwd: worktree, signal, timeout: TIMEOUT }, selected);
   return { ...result, worktree, text: `Provider: ${selected.provider}; model: ${selected.model}; routing: ${selected.reason}\n${result.text}\nWorktree retained: ${worktree}\nBased on HEAD; uncommitted changes are not included. Review git status, the diff, and untracked files before integration.` };

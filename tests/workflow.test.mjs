@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -45,10 +45,11 @@ test('noninteractive child receives EOF, and a running child can be cancelled', 
   assert.equal(timed.killed, true);
 });
 
-for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves']) {
+for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves', 'destination moves', 'multiple push URLs']) {
   test(`workflow publication: ${mode}`, async () => {
     const dir = await mkdtemp(join(tmpdir(), 'factory-workflow-test-'));
     const repo = join(dir, 'repo'), remote = join(dir, 'remote'), runsRoot = join(dir, 'runs');
+    const otherRemote = join(dir, 'other-remote');
     await mkdir(repo);
     async function git(cwd, ...args) {
       const r = await execute('git', args, { cwd });
@@ -70,6 +71,11 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves']) {
       await git(repo, 'push', '-u', 'origin', 'feature');
       const base = await git(repo, 'rev-parse', 'HEAD');
       await writeFile(join(repo, 'dirty.txt'), 'original edits');
+      const dirtyChecks = JSON.stringify({ checks: [[process.execPath, '-e', 'process.exit(23)']] });
+      if (mode === 'success') await writeFile(join(repo, '.factory.json'), dirtyChecks);
+      if (['destination moves', 'multiple push URLs'].includes(mode)) {
+        await git(dir, 'clone', '--bare', remote, otherRemote);
+      }
       const tasks = [
         { id: 'first', issue: 12, task: 'Add first', dependsOn: [], files: ['first.txt'], acceptance: ['first written'], checks: [0] },
         { id: 'second', issue: 12, task: 'Add second', dependsOn: ['first'], files: ['second.txt'], acceptance: ['second written'], checks: [0] },
@@ -81,7 +87,13 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves']) {
       let repairs = 0, reviews = 0, comments = 0;
       const agents = {
         async runCodex(_exec, { role, task }) {
-          if (role === 'plan') return { ok: true, answer: JSON.stringify({ tasks }) };
+          if (role === 'plan') {
+            if (mode === 'multiple push URLs') {
+              await git(repo, 'remote', 'set-url', '--add', '--push', 'origin', remote);
+              await git(repo, 'remote', 'set-url', '--add', '--push', 'origin', otherRemote);
+            }
+            return { ok: true, answer: JSON.stringify({ tasks }), model: 'planner' };
+          }
           assert.match(task, /diff --git/);
           reviews++;
           if (mode === 'success' && !repairs && task.includes('a/first.txt')) return { ok: true, answer: '{"verdict":"repair","findings":["Improve evidence"]}' };
@@ -89,6 +101,7 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves']) {
             const next = await git(repo, 'commit-tree', 'HEAD^{tree}', '-p', base, '-m', 'remote advanced');
             await git(repo, 'push', 'origin', next + ':refs/heads/feature');
           }
+          if (mode === 'destination moves') await git(repo, 'remote', 'set-url', 'origin', otherRemote);
           return { ok: true, answer: '{"verdict":"approve","findings":[]}' };
         },
         async runWorker(_exec, { base: workerBase, worktree, task }) {
@@ -129,11 +142,24 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves']) {
         assert.equal(repairs, 1);
         assert.equal(comments, 1);
         assert.equal(await git(remote, 'show', 'feature:parallel.txt'), 'parallel.txt');
+        assert.equal(await readFile(join(repo, '.factory.json'), 'utf8'), dirtyChecks);
+        const summary = JSON.parse(await readFile(join(runsRoot, (await readdir(runsRoot))[0], 'summary.json'), 'utf8'));
+        assert.equal(summary.attempts.length, 9);
+        assert.equal(new Set(summary.attempts.map(attempt => attempt.id)).size, 9);
+        assert.equal(summary.attempts[0].phase, 'planning');
+        assert.equal(summary.attempts.filter(attempt => attempt.phase === 'repair').length, 1);
+        const worker = summary.attempts.find(attempt => attempt.phase === 'implementation');
+        assert.equal(worker.requestedModel, 'fixture');
+        assert.equal(worker.observedModel, null);
+        assert.equal(worker.usage, null);
       } else {
         assert.match(report, /blocked/);
         assert.equal(comments, 0);
         if (mode !== 'branch moves') assert.equal(await git(remote, 'rev-parse', 'feature'), base);
         else assert.equal(await git(remote, 'log', '-1', '--format=%s', 'feature'), 'remote advanced');
+        if (['destination moves', 'multiple push URLs'].includes(mode)) {
+          assert.equal(await git(otherRemote, 'rev-parse', 'feature'), base);
+        }
       }
     } finally {
       await rm(dir, { recursive: true, force: true });

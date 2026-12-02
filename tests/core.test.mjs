@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { runCodex, runWorker, selectWorker } from '../extensions/core.mjs';
+import { execute, runCodex, runWorker, selectWorker } from '../extensions/core.mjs';
 
 const okMeters = { usage: Object.fromEntries(['rolling','weekly','monthly'].map(k => [k, { status: 'ok', percent: 30 }])) };
 const response = data => async () => ({ ok: true, json: async () => data });
@@ -19,11 +19,40 @@ test('Go uses the signed-in Console by default and falls back when capacity cann
   assert.equal((await selectWorker()).provider, 'codex');
   assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: response(okMeters) })).model, 'opencode-go/deepseek-v4.1-flash');
   const exhausted = structuredClone(okMeters); exhausted.usage.weekly.percent = 100;
-  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: response(exhausted) })).provider, 'codex');
-  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: async () => { throw Error('offline'); } })).provider, 'codex');
+  const blocked = await selectWorker({ exec: consoleToken, fetchUsage: response(exhausted) });
+  assert.equal(blocked.provider, 'codex');
+  assert.equal(blocked.meterStatus, 'exhausted');
+  assert.equal(blocked.meters.weekly.percent, 100);
+  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: async () => { throw Error('offline'); } })).meterStatus, 'unknown');
   assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: response({ usage: {} }) })).provider, 'codex');
   assert.equal((await selectWorker({ exec: async () => ({ code: 1, stderr: 'secret' }), fetchUsage: response(okMeters) })).provider, 'codex');
-  assert.equal((await selectWorker({ exec: async () => ({ code: 0, stdout: 'invalid' }), fetchUsage: response(okMeters) })).provider, 'codex');
+  assert.equal((await selectWorker({ exec: async () => ({ code: 0, stdout: 'invalid' }), fetchUsage: response(okMeters) })).meterStatus, 'credentials-unavailable');
+});
+
+test('real Codex stdout can contain null, and completion on the last line needs no newline', async () => {
+  const run = output => runCodex((_cmd, _args, opts) =>
+    execute(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', output], opts),
+  { task: 'fixture', cwd: process.cwd() });
+  assert.equal((await run('null\n')).ok, false);
+  const valid = await run('null\n' + codexDone().stdout);
+  assert.equal(valid.ok, true);
+  assert.equal(valid.observedModel, undefined);
+});
+
+test('Codex evidence survives a failed turn and omits unrelated event payloads', async () => {
+  const thread = { type: 'thread.started', thread_id: 'fixture-thread' };
+  const usage = { input_tokens: 20, cached_input_tokens: 5, output_tokens: 7, prompt: 'private' };
+  const events = [thread, { type: 'turn.completed', usage }, { type: 'turn.failed' }];
+  const result = await runCodex(async (_cmd, _args, opts) => {
+    const lines = events.map(event => JSON.stringify(event));
+    lines.forEach(opts.onLine);
+    return { code: 0, stdout: lines.join('\n') };
+  }, { task: 'fixture', cwd: process.cwd() });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.usage, {
+    source: 'codex-json', sessionId: 'fixture-thread',
+    records: [{ input_tokens: 20, cached_input_tokens: 5, output_tokens: 7 }],
+  });
 });
 
 test('Codex routing preserves shell metacharacters as data and reports failures', async () => {
@@ -99,7 +128,8 @@ test('healthy included Go capacity dispatches DeepSeek in the worktree', async (
   assert.equal(result.provider, 'opencode-go');
   assert.match(result.text, /model: opencode-go\/deepseek-v4\.1-flash/);
   assert.equal(call.cmd, 'pi');
-  assert.deepEqual(call.args.slice(0, 8), ['--no-session', '--no-mcp', '--no-approve', '--tools', 'read,edit,write,bash', '--mode', 'json', '--model']);
+  assert.ok(call.args.includes('--no-extensions'));
+  assert.match(call.args[call.args.indexOf('--extension') + 1], /opencode-console.*pi-extension\.js$/);
   assert.equal(result.ok, true);
   assert.equal(call.opts.cwd, '/tmp/factory-worktree');
 });

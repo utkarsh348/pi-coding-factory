@@ -64,6 +64,8 @@ Up to two ready tasks with disjoint file sets can run together. Terra reviews ea
 
 The factory records issue evidence with comments on mapped GitHub issues. Existing issues stay open for a maintainer to confirm any acceptance criteria outside the run. Worktree paths, model, commit, and check results are recorded in `~/.pi-coding-factory/runs/`. When a run fails or you cancel it, inspect the report and the retained worktrees before running it again. A completed or partial worker is not automatically relaunched. Remove finished worktrees with `git worktree remove` after review.
 
+Batch summaries include each planning, worker, repair, and review attempt. They capture the selected and observed models, available Go meter readings, and token counts from Codex or Pi's native JSON stream. Codex thread IDs can match attempts to native session records. Use a matching provider cost record for monetary amounts. A missing cost record leaves the amount unavailable.
+
 A worktree separates checkouts. It is not an OS sandbox. Use the factory in repositories whose project instructions and check commands you trust.
 
 ## Verify changes to the factory

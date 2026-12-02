@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execute, LUNA, runPiWorker, selectWorker } from './core.mjs';
-import { command, loadChecks, overlaps, pathsOf, safePath } from './workflow.mjs';
+import { command, loadChecks, overlaps, pathsOf, publicationDestination, safePath } from './workflow.mjs';
 
 export function approvesPlan(text) {
   return /^(?:(?:please|go ahead and) )?(?:execute|implement) (?:the|this) plan[.!]?$/i.test(text.trim());
@@ -76,13 +76,10 @@ export class PlanSession {
       }
       const base = (await this.git(root, 'rev-parse', 'HEAD')).trim();
       const ref = 'refs/heads/' + branch;
-      const remote = (await this.git(root, 'remote', 'get-url', '--push', 'origin')).trim();
-      if (remote !== (await this.git(root, 'remote', 'get-url', 'origin')).trim()) {
-        throw Error('Origin fetch and push URLs must match for guarded publication.');
-      }
-      const remoteBase = (await this.git(root, 'ls-remote', 'origin', ref)).trim().split(/\s+/)[0];
+      const remote = await publicationDestination(this.git.bind(this), root);
+      const remoteBase = (await this.git(root, 'ls-remote', '--', remote, ref)).trim().split(/\s+/)[0];
       if (remoteBase) {
-        await this.git(root, 'fetch', 'origin', ref);
+        await this.git(root, 'fetch', '--', remote, ref);
         await this.git(root, 'merge-base', '--is-ancestor', remoteBase, base);
       }
       await this.assertLocalScope(root, base);
@@ -92,7 +89,7 @@ export class PlanSession {
       await this.save('preparing', { dir, root, branch, ref, base, remoteFingerprint: fingerprint(remote), remoteBase, worktree });
       this.emit('evidence', dir);
       await this.git(root, 'worktree', 'add', '--detach', worktree, base);
-      const config = await loadChecks(worktree);
+      const config = await loadChecks(this.git.bind(this), worktree, base);
       const checks = this.run.plan.checks.map(index => config.checks[index]);
       if (checks.some(check => !check)) throw Error('Plan references a check missing from the committed .factory.json.');
       await this.save('preparing', { checks });
@@ -209,12 +206,12 @@ export class PlanSession {
       await this.save('publishing', { sha });
       if ((await this.git(run.root, 'symbolic-ref', 'HEAD')).trim() !== run.ref
         || (await this.git(run.root, 'rev-parse', run.ref)).trim() !== run.base) throw Error('Local feature branch moved.');
-      const destination = (await this.git(run.root, 'remote', 'get-url', '--push', 'origin')).trim();
+      const destination = await publicationDestination(this.git.bind(this), run.root);
       if (fingerprint(destination) !== run.remoteFingerprint) {
         throw Error('Origin push destination changed.');
       }
       await this.assertLocalScope(run.root, run.base);
-      await this.git(run.root, 'push', `--force-with-lease=${run.ref}:${run.remoteBase}`, 'origin', `${sha}:${run.ref}`);
+      await this.git(run.root, 'push', `--force-with-lease=${run.ref}:${run.remoteBase}`, '--', destination, `${sha}:${run.ref}`);
       await this.save('complete');
       this.emit('complete', `Published ${sha} to origin/${run.branch}\n${run.dir}`);
     } catch (error) {
