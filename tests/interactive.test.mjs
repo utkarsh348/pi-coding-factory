@@ -107,6 +107,29 @@ async function fixture(t) {
   return { repo, git, remote, base, runsRoot: join(dir, 'runs') };
 }
 
+test('interactive review stops at five completed repair rounds', async t => {
+  const { repo, git, remote, base, runsRoot } = await fixture(t);
+  let launches = 0;
+  const session = new PlanSession({
+    cwd: repo, runsRoot, route: async () => go,
+    worker: async (_exec, { worktree }) => {
+      await writeFile(join(worktree, 'count.mjs'),
+        `// Revision ${++launches}\nexport const count = s => s.split('\\n').filter(line => line.trim()).length;\n`);
+      return { ok: true };
+    },
+  });
+  session.recordPlan(plan);
+  let candidate = await session.execute();
+  for (let round = 1; round <= 5; round++) {
+    candidate = await session.submitReview({ tree: candidate.tree, verdict: 'repair', findings: ['Revise candidate.'] });
+  }
+  await session.submitReview({ tree: candidate.tree, verdict: 'repair', findings: ['Revise candidate.'] });
+  assert.equal(launches, 6);
+  assert.equal(session.run.repairs, 5);
+  assert.equal(session.run.phase, 'blocked');
+  assert.equal(await git(remote, 'rev-parse', 'refs/heads/feature/sample'), base);
+});
+
 for (const scenario of ['publish', 'remote moved', 'quota after partial edit', 'candidate changed', 'cancel']) {
   test(`interactive sample · ${scenario}`, async t => {
     const { repo, git, remote, base, runsRoot } = await fixture(t);

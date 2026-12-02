@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execute, LUNA, runPiWorker, selectWorker } from './core.mjs';
-import { command, loadChecks, overlaps, pathsOf, publicationDestination, safePath } from './workflow.mjs';
+import { command, loadChecks, MAX_REPAIRS, overlaps, pathsOf, publicationDestination, safePath } from './workflow.mjs';
 
 export function approvesPlan(text) {
   return /^(?:(?:please|go ahead and) )?(?:execute|implement) (?:the|this) plan[.!]?$/i.test(text.trim());
@@ -192,8 +192,8 @@ export class PlanSession {
     this.emit('review', verdict === 'repair' ? findings.join('\n') : `Terra approved ${tree}.`);
     try {
       if (verdict === 'repair') {
+        if (run.repairs >= MAX_REPAIRS) throw Error(`The candidate still needs repair after ${MAX_REPAIRS} rounds.`);
         await this.save('repairing', { repairs: run.repairs + 1, findings });
-        if (run.repairs > 5) throw Error('The candidate still needs repair after five attempts.');
         return await this.dispatch(findings);
       }
       await this.save('publishing', { verdict });

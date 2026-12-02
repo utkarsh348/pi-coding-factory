@@ -22,6 +22,21 @@ test('command parsing rejects ambiguous selectors and validates safe plan paths 
   assert.throws(() => validatePlan({ tasks: [{ ...task, issue: 99 }] }, source), /mapping/);
 });
 
+test('natural language defaults to a plan and execution requires an explicit selector', () => {
+  const prompt = 'Add a "--dry-run" option and test its output.';
+  for (const input of [prompt, 'plan ' + prompt]) {
+    assert.deepEqual(parseCommand(input), { action: 'plan', prompt, limit: 5 });
+  }
+  assert.equal(parseCommand('plan --prompt "Add a dry-run option"').prompt, 'Add a dry-run option');
+  assert.equal(parseCommand('plan Preserve an unmatched " in the example').prompt, 'Preserve an unmatched " in the example');
+  assert.equal(parseCommand('run --prompt "Add a dry-run option"').action, 'run');
+  assert.throws(() => parseCommand('run Add a dry-run option'));
+  assert.throws(() => parseCommand('run --prompt "Add a dry-run option" --issues 12'));
+  assert.throws(() => parseCommand('list --prompt "Add a dry-run option"'));
+  assert.throws(() => parseCommand('plan --promt "Add a dry-run option"'));
+  assert.throws(() => parseCommand('plan ' + 'x'.repeat(32001)), /32,000/);
+});
+
 test('zero exit with a failed or incomplete turn is not success, and Vercel requires an MCP event', async () => {
   const message = { type: 'item.completed', item: { type: 'agent_message', text: 'Everything worked' } };
   const completed = { type: 'turn.completed' };
@@ -46,7 +61,7 @@ test('noninteractive child receives EOF, and a running child can be cancelled', 
 });
 
 for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
-  'destination moves', 'multiple push URLs', 'metered worker failure']) {
+  'destination moves', 'multiple push URLs', 'metered worker failure', 'fifth repair approves', 'repair limit reached']) {
   test(`workflow publication: ${mode}`, async () => {
     const dir = await mkdtemp(join(tmpdir(), 'factory-workflow-test-'));
     const repo = join(dir, 'repo'), remote = join(dir, 'remote'), runsRoot = join(dir, 'runs');
@@ -71,6 +86,8 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
       await git(repo, 'remote', 'add', 'origin', remote);
       await git(repo, 'push', '-u', 'origin', 'feature');
       const base = await git(repo, 'rev-parse', 'HEAD');
+      const natural = ['fifth repair approves', 'repair limit reached'].includes(mode);
+      const prompt = 'Add first.txt and check its content.';
       await writeFile(join(repo, 'dirty.txt'), 'original edits');
       const dirtyChecks = JSON.stringify({ checks: [[process.execPath, '-e', 'process.exit(23)']] });
       if (mode === 'success') await writeFile(join(repo, '.factory.json'), dirtyChecks);
@@ -84,11 +101,17 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
       if (mode === 'success') tasks.push(
         { id: 'parallel', issue: 12, task: 'Add parallel', dependsOn: [], files: ['parallel.txt'], acceptance: ['parallel written'], checks: [0] },
       );
+      if (natural) {
+        tasks.length = 1;
+        tasks[0].issue = null;
+      }
       const started = [];
+      const worktrees = new Set();
       let repairs = 0, reviews = 0, comments = 0;
       const agents = {
         async runCodex(_exec, { role, task }) {
           if (role === 'plan') {
+            if (natural) assert.ok(task.includes(JSON.stringify(prompt)));
             if (mode === 'multiple push URLs') {
               await git(repo, 'remote', 'set-url', '--add', '--push', 'origin', remote);
               await git(repo, 'remote', 'set-url', '--add', '--push', 'origin', otherRemote);
@@ -96,7 +119,11 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
             return { ok: true, answer: JSON.stringify({ tasks }), model: 'planner' };
           }
           assert.match(task, /diff --git/);
+          assert.match(task, /Request edits only to approved files/);
           reviews++;
+          if (natural && (repairs < 5 || mode === 'repair limit reached')) {
+            return { ok: true, answer: JSON.stringify({ verdict: 'repair', findings: ['Repair ' + (repairs + 1)] }) };
+          }
           if (mode === 'success' && !repairs && task.includes('a/first.txt')) return { ok: true, answer: '{"verdict":"repair","findings":["Improve evidence"]}' };
           if (mode === 'branch moves') {
             const next = await git(repo, 'commit-tree', 'HEAD^{tree}', '-p', base, '-m', 'remote advanced');
@@ -121,28 +148,50 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
             worktree = await mkdtemp(join(dir, 'worker-'));
             await git(repo, 'worktree', 'add', '--detach', worktree, workerBase);
           }
+          worktrees.add(worktree);
+          if (natural && findings) assert.equal(findings, 'Repair ' + repairs);
           if (mode === 'success' && files[0] === 'first.txt' && !findings) {
             await new Promise(resolve => setTimeout(resolve, 30));
             assert.ok(started.includes('parallel.txt'), 'the disjoint worker should already be running');
           }
           if (files[0] === 'second.txt') assert.equal(await readFile(join(worktree, 'first.txt'), 'utf8'), 'first.txt');
-          await writeFile(join(worktree, mode === 'out-of-scope' ? 'outside.txt' : files[0]), files[0]);
+          await writeFile(join(worktree, mode === 'out-of-scope' ? 'outside.txt' : files[0]),
+            natural ? String(repairs) : files[0]);
           return { ok: true, worktree, model: 'fixture', text: 'check evidence' };
         },
       };
       const exec = async (name, args, options) => {
         if (name === 'git' && args.join(' ') === 'remote get-url origin') return { code: 0, stdout: 'git@github.com:fixture/repo.git' };
         if (name !== 'gh') return execute(name, args, options);
+        assert.equal(natural, false, 'a natural-language request must not call GitHub');
         if (args[0] === 'repo') { assert.equal(args[2], 'github.com/fixture/repo'); return { code: 0, stdout: '{"nameWithOwner":"fixture/repo"}' }; }
         if (args[1] === 'view') return { code: 0, stdout: '{"number":12,"state":"OPEN","title":"Fixture"}' };
         comments++;
         assert.match(await readFile(args.at(-1), 'utf8'), /second: integrated/);
         return { code: 0, stdout: '' };
       };
-      const report = await factory('run --issues 12', { cwd: repo, agents, exec, runsRoot });
+      const context = { cwd: repo, agents, exec, runsRoot };
+      if (mode === 'fifth repair approves') {
+        assert.deepEqual(JSON.parse(await factory('plan ' + prompt, context)), { tasks });
+        assert.deepEqual(started, []);
+        assert.equal(await git(remote, 'rev-parse', 'feature'), base);
+      }
+      const report = await factory(natural ? 'run --prompt "' + prompt + '"' : 'run --issues 12', context);
       assert.equal(await readFile(join(repo, 'dirty.txt'), 'utf8'), 'original edits');
       assert.equal(await git(repo, 'rev-parse', 'HEAD'), base);
-      if (mode === 'success') {
+      if (natural) {
+        assert.equal(repairs, 5);
+        assert.equal(reviews, 6);
+        assert.equal(started.length, 6);
+        assert.equal(worktrees.size, 1);
+        if (mode === 'fifth repair approves') {
+          assert.match(report, /first: integrated/);
+          assert.equal(await git(remote, 'show', 'feature:first.txt'), '5');
+        } else {
+          assert.match(report, /first: blocked.*after 5 repair rounds/);
+          assert.equal(await git(remote, 'rev-parse', 'feature'), base);
+        }
+      } else if (mode === 'success') {
         assert.match(report, /second: integrated/);
         assert.equal(await git(remote, 'show', 'feature:second.txt'), 'second.txt');
         assert.equal(repairs, 1);

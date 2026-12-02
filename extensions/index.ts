@@ -23,7 +23,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
   pi.registerCommand('factory', {
-    description: 'Inspect, plan, or run coding factory tasks',
+    description: 'Plan a plain-language request, run a batch, or inspect factory status',
     async handler(args, ctx) {
       if (planMode.active()) {
         ctx.ui.notify('Exit plan mode before using the batch factory command.', 'warning');
