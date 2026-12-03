@@ -68,4 +68,4 @@ Run on a named feature branch with an `origin` remote. The factory allows up to 
 
 Run reports and retained worktrees are under `~/.pi-coding-factory/runs/`. Batch reports include checks, model usage, session paths, and publication status. Worktrees share Git configuration and system access, so use trusted projects and commands.
 
-The design notes are in [docs/pi-native-agents.md](docs/pi-native-agents.md). To verify changes to the factory, run `npm test` and `git diff --check`.
+The Pi-native design notes are in [docs/pi-native-agents.md](docs/pi-native-agents.md). The [transcript UI plan](docs/agent-transcript-ui-plan.md) defines the renderer and GIF review loop. To verify changes, run `npm test` and `git diff --check`.
