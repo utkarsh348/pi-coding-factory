@@ -42,6 +42,14 @@ Live status sits above the prompt: role, model, phase, elapsed time, and the lat
 
 Use **↑/↓** to select an agent, **Enter** to open its transcript, and **Esc** to return. The transcript shows earlier output from the saved Pi session, then follows new text and tool results as they arrive. It is read-only while the parent keeps working. Completed transcripts remain available to reopen, and interrupted attempts are labelled. `/factory-cancel` stops the run.
 
+## Demo and usage check
+
+![Pi Coding Factory terminal demo](docs/factory-demo.gif)
+
+The clip opens saved plan, implementation, and review transcripts in Pi. It ends with the matched token check.
+
+Across three plan and review pairs, scoped handoffs cut median uncached input by 37%. Three repair and review pairs showed a 30.3% reduction. All 12 runs passed acceptance checks. [Method and pair data](docs/usage-benchmark.md).
+
 ## Other commands
 
 | Command | Purpose |

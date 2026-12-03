@@ -1,0 +1,13 @@
+workload,pair,context,first_model,review_model,thinking,uncached_input,cache_read,total_input,output,accepted
+plan-review,1,full,openai-codex/gpt-6.1-terra,openai-codex/gpt-6.1-terra,medium/medium,4971,4224,9195,141,true
+plan-review,1,scoped,openai-codex/gpt-6.1-terra,openai-codex/gpt-6.1-terra,medium/medium,5564,0,5564,180,true
+plan-review,2,full,openai-codex/gpt-6.1-terra,openai-codex/gpt-6.1-terra,medium/medium,7151,2048,9199,159,true
+plan-review,2,scoped,openai-codex/gpt-6.1-terra,openai-codex/gpt-6.1-terra,medium/medium,3258,2304,5562,177,true
+plan-review,3,full,openai-codex/gpt-6.1-terra,openai-codex/gpt-6.1-terra,medium/medium,7021,2176,9197,150,true
+plan-review,3,scoped,openai-codex/gpt-6.1-terra,openai-codex/gpt-6.1-terra,medium/medium,4426,1152,5578,159,true
+repair,1,full,openai-codex/gpt-6-luna,openai-codex/gpt-6.1-terra,medium/medium,8402,9216,17618,341,true
+repair,1,scoped,openai-codex/gpt-6-luna,openai-codex/gpt-6.1-terra,medium/medium,5853,4608,10461,300,true
+repair,2,full,openai-codex/gpt-6-luna,openai-codex/gpt-6.1-terra,medium/medium,8494,7168,15662,340,true
+repair,2,scoped,openai-codex/gpt-6-luna,openai-codex/gpt-6.1-terra,medium/medium,6947,3200,10147,259,true
+repair,3,full,openai-codex/gpt-6-luna,openai-codex/gpt-6.1-terra,medium/medium,8232,4736,12968,291,true
+repair,3,scoped,openai-codex/gpt-6-luna,openai-codex/gpt-6.1-terra,medium/medium,5406,2944,8350,283,true
