@@ -1,79 +1,176 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { execute, runCodex, runWorker, selectWorker } from '../extensions/core.mjs';
+import { execute, LUNA, runPiReadOnly, runPiWorker, runWorker, selectWorker, TERRA } from '../extensions/core.mjs';
+import { consoleToken, okMeters, piExec, response } from './pi-fixture.mjs';
 
-const okMeters = { usage: Object.fromEntries(['rolling','weekly','monthly'].map(k => [k, { status: 'ok', percent: 30 }])) };
-const response = data => async () => ({ ok: true, json: async () => data });
-const consoleToken = async () => ({ code: 0, stdout: JSON.stringify({ access_token: 'test-token' }) });
-
-const codexDone = () => ({ code: 0, stdout: [
-  { type: 'item.completed', item: { type: 'agent_message', text: 'done' } },
-  { type: 'turn.completed' },
-].map(e => JSON.stringify(e)).join('\n') });
-
-test('Go uses the signed-in Console by default and falls back when capacity cannot be confirmed', async () => {
-  assert.equal((await selectWorker()).provider, 'codex');
-  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: response(okMeters) })).model, 'opencode-go/deepseek-v4.1-flash');
+test('Go uses the Pi credential and falls back when capacity cannot be confirmed', async () => {
+  assert.equal((await selectWorker()).provider, 'openai-codex');
+  assert.equal((await selectWorker({ getGoAuth: consoleToken, fetchUsage: response(okMeters) })).model, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal((await selectWorker({ getGoAuth: async () => ({ apiKey: 'from-auth' }), fetchUsage: response(okMeters) })).provider, 'opencode-go');
+  const nested = await selectWorker({
+    getGoAuth: async () => ({ auth: { apiKey: 'fixture-pi-key' }, source: 'provider' }),
+    fetchUsage: async (url, options) => {
+      assert.equal(url, 'https://opencode.ai/inference/go/v1/usage');
+      assert.equal(options.headers.Authorization, 'Bearer fixture-pi-key');
+      return response(okMeters)();
+    },
+  });
+  assert.equal(nested.provider, 'opencode-go');
   const exhausted = structuredClone(okMeters); exhausted.usage.weekly.percent = 100;
-  const blocked = await selectWorker({ exec: consoleToken, fetchUsage: response(exhausted) });
-  assert.equal(blocked.provider, 'codex');
+  const blocked = await selectWorker({ getGoAuth: consoleToken, fetchUsage: response(exhausted) });
+  assert.equal(blocked.provider, 'openai-codex');
   assert.equal(blocked.meterStatus, 'exhausted');
   assert.equal(blocked.meters.weekly.percent, 100);
   exhausted.usage.weekly.status = 'rate-limited';
-  const limited = await selectWorker({ exec: consoleToken, fetchUsage: response(exhausted) });
+  const limited = await selectWorker({ getGoAuth: consoleToken, fetchUsage: response(exhausted) });
   assert.equal(limited.meterStatus, 'exhausted');
   assert.equal(limited.meters.weekly.status, 'rate-limited');
-  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: async () => { throw Error('offline'); } })).meterStatus, 'unknown');
-  assert.equal((await selectWorker({ exec: consoleToken, fetchUsage: response({ usage: {} }) })).provider, 'codex');
-  assert.equal((await selectWorker({ exec: async () => ({ code: 1, stderr: 'secret' }), fetchUsage: response(okMeters) })).provider, 'codex');
-  assert.equal((await selectWorker({ exec: async () => ({ code: 0, stdout: 'invalid' }), fetchUsage: response(okMeters) })).meterStatus, 'credentials-unavailable');
+  assert.equal((await selectWorker({ getGoAuth: consoleToken, fetchUsage: async () => { throw Error('offline'); } })).meterStatus, 'unknown');
+  assert.equal((await selectWorker({ getGoAuth: consoleToken, fetchUsage: response({ usage: {} }) })).provider, 'openai-codex');
+  assert.equal((await selectWorker({ getGoAuth: async () => undefined, fetchUsage: response(okMeters) })).meterStatus, 'credentials-unavailable');
 });
 
-test('real Codex stdout can contain null, and completion on the last line needs no newline', async () => {
-  const run = output => runCodex((_cmd, _args, opts) =>
-    execute(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', output], opts),
-  { task: 'fixture', cwd: process.cwd() });
-  assert.equal((await run('null\n')).ok, false);
-  const valid = await run('null\n' + codexDone().stdout);
-  assert.equal(valid.ok, true);
-  assert.equal(valid.observedModel, undefined);
+test('every delegated role launches Pi RPC with a resolved model before prompting', async () => {
+  const plan = piExec();
+  assert.equal((await runPiReadOnly(plan, { task: 'plan it', cwd: '/repo', role: 'plan' })).ok, true);
+  const [{ args }] = plan.calls;
+  assert.equal(args[args.indexOf('--mode') + 1], 'rpc');
+  assert.ok(args.includes('--no-extensions'));
+  assert.ok(args.includes('--no-mcp'));
+  assert.equal(args[args.indexOf('--tools') + 1], 'read,grep,find,ls');
+  assert.equal(args[args.indexOf('--model') + 1], 'openai-codex/' + TERRA);
+  assert.equal((await runPiReadOnly(piExec(), { task: 'review it', cwd: '/repo', role: 'review' })).observedModel, 'openai-codex/' + TERRA);
+  assert.equal((await runPiReadOnly(piExec(), { task: 'probe', cwd: '/repo', role: 'integration' })).observedModel, LUNA);
+
+  const worker = await runPiWorker(piExec(), { route: { model: LUNA }, handoff: 'task', worktree: '/tmp' });
+  assert.equal(worker.ok, true);
 });
 
-test('Codex evidence survives a failed turn and omits unrelated event payloads', async () => {
-  const thread = { type: 'thread.started', thread_id: 'fixture-thread' };
-  const usage = { input_tokens: 20, cached_input_tokens: 5, output_tokens: 7, prompt: 'private' };
-  const events = [thread, { type: 'turn.completed', usage }, { type: 'turn.failed' }];
-  const result = await runCodex(async (_cmd, _args, opts) => {
-    const lines = events.map(event => JSON.stringify(event));
-    lines.forEach(opts.onLine);
-    return { code: 0, stdout: lines.join('\n') };
-  }, { task: 'fixture', cwd: process.cwd() });
-  assert.equal(result.ok, false);
-  assert.deepEqual(result.usage, {
-    source: 'codex-json', sessionId: 'fixture-thread',
-    records: [{ input_tokens: 20, cached_input_tokens: 5, output_tokens: 7 }],
+test('a wrong model, a missing session, and a handled prompt all fail closed', async () => {
+  const wrong = await runPiReadOnly(piExec({
+    state: () => ({ model: { provider: 'openai-codex', id: 'other' }, sessionFile: '/tmp/session.jsonl', sessionId: 's' }),
+  }), { task: 'plan', cwd: '/repo', role: 'plan' });
+  assert.equal(wrong.ok, false);
+  assert.match(wrong.text, /could not select/i);
+
+  const missing = await runPiReadOnly(piExec({
+    state: ({ sessionDir }) => ({ model: { provider: 'openai-codex', id: TERRA }, sessionFile: '/tmp/outside.jsonl', sessionId: 's' }),
+  }), { task: 'plan', cwd: '/repo', role: 'plan' });
+  assert.equal(missing.ok, false);
+  assert.match(missing.text, /session/i);
+
+  const handled = await runPiReadOnly(piExec({
+    prompt: ({ reply, command }) => reply({ type: 'response', id: command.id, command: 'prompt', success: true, data: { disposition: 'handled' } }),
+  }), { task: 'plan', cwd: '/repo', role: 'plan' });
+  assert.equal(handled.ok, false);
+  assert.match(handled.text, /did not start/i);
+});
+
+test('adapter records native usage from completed turns and compaction', async () => {
+  const usage = { input: 20, output: 7, cacheRead: 5, cacheWrite: 1, totalTokens: 33, reasoning: 2 };
+  const result = await runPiWorker(piExec({
+    prompt: ({ reply, command, emit, provider, id }) => {
+      reply({ type: 'response', id: command.id, command: 'prompt', success: true, data: { disposition: 'started' } });
+      emit({ type: 'message_end', message: {
+        role: 'assistant', provider, model: id, stopReason: 'stop',
+        content: [{ type: 'text', text: 'done' }], usage,
+      } });
+      emit({ type: 'compaction_end', result: { usage: { input: 4, output: 1 } } });
+      emit({ type: 'agent_settled', aborted: false });
+    },
+  }), { route: { model: LUNA }, handoff: 'task', worktree: '/tmp' });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.usage.records, [
+    usage,
+    { input: 4, output: 1 },
+  ]);
+});
+
+test('quota exhaustion is distinct from a generic provider error', async () => {
+  for (const [errorMessage, quota] of [['Weekly usage limit reached', true], ['429 Too Many Requests', false]]) {
+    const result = await runPiWorker(piExec({
+      prompt: ({ reply, command, emit, provider, id }) => {
+        reply({ type: 'response', id: command.id, command: 'prompt', success: true, data: { disposition: 'started' } });
+        emit({ type: 'message_end', message: { role: 'assistant', provider, model: id, stopReason: 'error', errorMessage } });
+        emit({ type: 'agent_settled', aborted: false });
+      },
+    }), { route: { model: LUNA }, handoff: 'task', worktree: '/tmp' });
+    assert.equal(result.ok, false);
+    assert.equal(result.quota, quota);
+  }
+});
+
+test('service verification requires a connected Pi MCP read and an observed call', async () => {
+  const invalid = await runPiReadOnly(piExec(), { task: 'probe', cwd: '/repo', role: 'integration', service: 'vercel' });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.text, /MCP server/i);
+
+  const serviceTools = ['mcp__vercel__get_deployment'];
+  const unavailable = await runPiReadOnly(piExec({
+    prompt: ({ reply, command, prompts }) => {
+      assert.deepEqual(prompts, ['/factory-service-ready']);
+      reply({ type: 'response', id: command.id, success: true, data: { disposition: 'handled' } });
+    },
+  }), { task: 'probe', cwd: '/repo', role: 'integration', service: 'vercel', serviceTools });
+  assert.equal(unavailable.ok, false);
+  assert.match(unavailable.text, /No permitted MCP read tools/);
+
+  const exec = piExec({
+    prompt: ({ reply, command, emit, provider, id }) => {
+      if (command.message === '/factory-service-ready') {
+        emit({ type: 'extension_ui_request', method: 'notify', message: 'Factory MCP reads ready.' });
+        return reply({ type: 'response', id: command.id, command: 'prompt', success: true, data: { disposition: 'handled' } });
+      }
+      reply({ type: 'response', id: command.id, command: 'prompt', success: true, data: { disposition: 'started' } });
+      emit({ type: 'tool_execution_start', toolName: 'mcp__vercel__get_deployment' });
+      emit({ type: 'tool_execution_end', toolName: 'mcp__vercel__get_deployment', isError: false });
+      emit({ type: 'message_end', message: {
+        role: 'assistant', provider, model: id, stopReason: 'stop', content: [{ type: 'text', text: 'Target matched.' }],
+      } });
+      emit({ type: 'agent_settled', aborted: false });
+    },
   });
+  const result = await runPiReadOnly(exec, { task: 'probe', cwd: '/repo', role: 'integration', service: 'vercel',
+    serviceTools });
+  assert.equal(result.ok, true);
+  assert.match(result.text, /MCP reads observed: mcp__vercel__get_deployment/);
+  const args = exec.calls[0].args;
+  assert.ok(args.includes('builtin:mcp'));
+  assert.equal(args[args.indexOf('--factory-service-tools') + 1], 'mcp__vercel__get_deployment');
 });
 
-test('Codex routing preserves shell metacharacters as data and reports failures', async () => {
-  let call;
-  const exec = async (...args) => { call = args; return codexDone(); };
-  assert.equal((await runCodex(exec, { task: 'check $(touch bad)', cwd: '/repo', role: 'plan' })).ok, true);
-  assert.equal(call[0], 'codex'); assert.equal(call[1][2], 'gpt-6.1-terra');
-  assert.ok(call[1].at(-1).includes('$(touch bad)'));
-  assert.equal((await runCodex(exec, { task: '  ', cwd: '/repo' })).ok, false);
-  assert.equal((await runCodex(async () => ({ code: 0, killed: true }), { task: 'x', cwd: '/repo' })).ok, false);
-  assert.equal((await runCodex(async () => { throw Error('missing'); }, { task: 'x', cwd: '/repo' })).ok, false);
+test('a cancelled or timed-out child is not a successful turn', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const cancelled = await runPiWorker(piExec({ killed: true }), { route: { model: LUNA }, handoff: 'task', worktree: '/tmp', signal: controller.signal });
+  assert.equal(cancelled.ok, false);
+  assert.match(cancelled.text, /cancelled/i);
+  const timed = await runPiWorker(piExec({ killed: true }), { route: { model: LUNA }, handoff: 'task', worktree: '/tmp' });
+  assert.equal(timed.ok, false);
+  assert.match(timed.text, /timed out/i);
 });
 
 function realExec(command, args, opts = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(command, args, { cwd: opts.cwd, env: { ...process.env, GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'Test', GIT_CONFIG_KEY_1: 'user.email', GIT_CONFIG_VALUE_1: 'test@example.invalid' } });
     let stdout = '', stderr = ''; p.stdout.on('data', x => stdout += x); p.stderr.on('data', x => stderr += x); p.on('error', reject); p.on('close', code => resolve({ code, stdout, stderr }));
+  });
+}
+
+function fakeWorktreePi({ file = 'file.txt', change = 'worker change' } = {}) {
+  return piExec({
+    prompt: ({ reply, command, cwd, emit, provider, id }) => {
+      reply({ type: 'response', id: command.id, command: 'prompt', success: true, data: { disposition: 'started' } });
+      mkdirSync(cwd, { recursive: true });
+      writeFileSync(join(cwd, file), change);
+      emit({ type: 'message_end', message: { role: 'assistant', provider, model: id, stopReason: 'stop', content: [{ type: 'text', text: 'done' }] } });
+      emit({ type: 'agent_settled', aborted: false });
+    },
   });
 }
 
@@ -86,17 +183,16 @@ test('worker changes a separate worktree and leaves dirty checkout untouched', a
       const result = await realExec('git', args, { cwd: repo }); assert.equal(result.code, 0, result.stderr);
     }
     await writeFile(join(repo, 'file.txt'), 'original dirty');
-    let workerCall;
+    const pi = fakeWorktreePi();
     const exec = async (cmd, args, opts) => {
-      if (cmd === 'pnpm') return { code: 1 };
-      if (cmd === 'codex') { workerCall = { args, opts }; await writeFile(join(opts.cwd, 'file.txt'), 'worker change'); return codexDone(); }
+      if (cmd === 'pi') return pi(cmd, args, opts);
       return realExec(cmd, args, opts);
     };
     const result = await runWorker(exec, { task: 'change file', cwd: repo, worktreeRoot: join(dir, 'worktrees') });
-    assert.equal(result.ok, true); assert.equal(result.provider, 'codex');
+    assert.equal(result.ok, true); assert.equal(result.provider, 'openai-codex');
     assert.equal(await readFile(join(repo, 'file.txt'), 'utf8'), 'original dirty');
     assert.equal(await readFile(join(result.worktree, 'file.txt'), 'utf8'), 'worker change');
-    assert.ok(workerCall.args.includes('gpt-6-luna'));
+    assert.equal(pi.calls[0].args[pi.calls[0].args.indexOf('--model') + 1], LUNA);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -106,7 +202,7 @@ test('a failed worker is not retried and its worktree is reported', async () => 
   const fs = { mkdir: async () => {}, mkdtemp: async () => '/tmp/factory-worktree' };
   const result = await runWorker(exec, { task: 'fix', cwd: '/repo', fs, worktreeRoot: '/tmp' });
   assert.equal(result.ok, false); assert.equal(result.worktree, '/tmp/factory-worktree');
-  assert.deepEqual(calls, ['git', 'git', 'pnpm', 'codex']);
+  assert.deepEqual(calls, ['git', 'git', 'git', 'pi']);
 });
 
 test('failed worktree creation never starts a worker', async () => {
@@ -118,22 +214,42 @@ test('failed worktree creation never starts a worker', async () => {
 });
 
 test('healthy included Go capacity dispatches DeepSeek in the worktree', async () => {
-  let call;
+  const worktree = await mkdtemp(join(tmpdir(), 'factory-go-'));
+  try {
+    const pi = fakeWorktreePi();
+    const exec = async (cmd, args, opts) => {
+      if (cmd === 'git') return { code: 0, stdout: '/repo' };
+      return pi(cmd, args, opts);
+    };
+    const fs = { mkdir: async () => {}, mkdtemp: async () => worktree };
+    const result = await runWorker(exec, { task: 'fix', cwd: '/repo', fs, worktreeRoot: '/tmp',
+      fetchUsage: response(okMeters), getGoAuth: consoleToken });
+    assert.equal(result.provider, 'opencode-go');
+    assert.match(result.text, /model: opencode-go\/deepseek-v4\.1-flash/);
+    const [{ cmd, args }] = pi.calls;
+    assert.equal(cmd, 'pi');
+    assert.ok(args.includes('--no-extensions'));
+    assert.match(args[args.indexOf('--extension') + 1], /opencode-console.*pi-extension\.js$/);
+    assert.equal(result.ok, true);
+  } finally {
+    await rm(worktree, { recursive: true, force: true });
+  }
+});
+
+test('the worker routes a Pi stdout stream through the real execute adapter', async () => {
+  const script = [
+    "process.stdin.setEncoding('utf8');let b='';",
+    "process.stdin.on('data',c=>{b+=c;const ls=b.split('\\n');b=ls.pop();for(const l of ls){const e=JSON.parse(l);",
+    "if(e.type==='get_state')process.stdout.write(JSON.stringify({type:'response',id:e.id,command:'get_state',success:true,data:{model:{provider:'openai-codex',id:'gpt-6-luna'},sessionFile:process.argv[1]+'/s.jsonl',sessionId:'s',thinkingLevel:'medium'}})+'\\n');",
+    "else if(e.type==='prompt'){process.stdout.write(JSON.stringify({type:'response',id:e.id,command:'prompt',success:true,data:{disposition:'started'}})+'\\n');",
+    "process.stdout.write(JSON.stringify({type:'message_end',message:{role:'assistant',provider:'openai-codex',model:'gpt-6-luna',stopReason:'stop',content:[{type:'text',text:'done'}],usage:{input:12,output:4}}})+'\\n');",
+    "process.stdout.write(JSON.stringify({type:'agent_settled',aborted:false})+'\\n');}}});",
+  ].join('');
   const exec = async (cmd, args, opts) => {
-    if (cmd === 'git') return { code: 0, stdout: '/repo' };
-    if (cmd === 'pnpm') return consoleToken();
-    call = { cmd, args, opts };
-    return { code: 0, stdout: JSON.stringify({ type: 'message_end', message: {
-      role: 'assistant', provider: 'opencode-go', model: 'deepseek-v4.1-flash', stopReason: 'stop', content: [{ type: 'text', text: 'done' }],
-    } }) };
+    const sessionDir = args[args.indexOf('--session-dir') + 1];
+    return execute(process.execPath, ['-e', script, sessionDir], opts);
   };
-  const fs = { mkdir: async () => {}, mkdtemp: async () => '/tmp/factory-worktree' };
-  const result = await runWorker(exec, { task: 'fix', cwd: '/repo', fs, worktreeRoot: '/tmp', fetchUsage: response(okMeters) });
-  assert.equal(result.provider, 'opencode-go');
-  assert.match(result.text, /model: opencode-go\/deepseek-v4\.1-flash/);
-  assert.equal(call.cmd, 'pi');
-  assert.ok(call.args.includes('--no-extensions'));
-  assert.match(call.args[call.args.indexOf('--extension') + 1], /opencode-console.*pi-extension\.js$/);
+  const result = await runPiWorker(exec, { route: { model: LUNA }, handoff: 'task', worktree: '/tmp' });
   assert.equal(result.ok, true);
-  assert.equal(call.opts.cwd, '/tmp/factory-worktree');
+  assert.deepEqual(result.usage.records, [{ input: 12, output: 4 }]);
 });

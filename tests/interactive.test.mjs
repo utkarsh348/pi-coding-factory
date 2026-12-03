@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { execute, LUNA, runPiWorker } from '../extensions/core.mjs';
 import { approvesPlan, PlanSession } from '../extensions/interactive.mjs';
+import { piExec } from './pi-fixture.mjs';
 
 const go = { provider: 'opencode-go', model: 'opencode-go/deepseek-v4.1-flash', reason: 'Available' };
 const plan = {
@@ -19,68 +20,65 @@ test('only a direct approval phrase starts a plan', () => {
   }
 });
 
-test('a Pi worker sends the full handoff via file and streams activity', async t => {
+test('a Pi worker sends the bounded handoff through RPC and streams activity', async t => {
   const runDir = await mkdtemp(join(tmpdir(), 'factory-protocol-'));
   t.after(() => rm(runDir, { recursive: true, force: true }));
   const events = [];
-  const result = await runPiWorker(async (cmd, args, { onLine }) => {
-    assert.equal(cmd, 'pi');
-    assert.ok(args.includes(LUNA));
-    assert.ok(args.includes('--no-extensions'));
-    assert.equal(await readFile(args.find(value => value.startsWith('@')).slice(1), 'utf8'), plan.markdown);
-    onLine(JSON.stringify({ type: 'tool_execution_start', toolName: 'edit' }));
-    assert.deepEqual(events, ['Worker started edit']);
-    onLine(JSON.stringify({ type: 'message_end', message: {
-      role: 'assistant', provider: 'openai-codex', model: 'gpt-6-luna',
-      stopReason: 'stop', content: [{ type: 'text', text: 'Done' }],
-    } }));
-    return { code: 0 };
-  }, { route: { model: LUNA }, runDir, worktree: runDir, handoff: plan.markdown, activity: x => events.push(x) });
+  const prompts = [];
+  const result = await runPiWorker(piExec({
+    prompt: ({ reply, command, emit, provider, id }) => {
+      prompts.push(command.message);
+      reply({ type: 'response', id: command.id, command: 'prompt', success: true, data: { disposition: 'started' } });
+      emit({ type: 'tool_execution_start', toolName: 'edit' });
+      assert.deepEqual(events, ['Started edit']);
+      emit({ type: 'message_end', message: {
+        role: 'assistant', provider, model: id, stopReason: 'stop', content: [{ type: 'text', text: 'Done' }],
+      } });
+      emit({ type: 'agent_settled', aborted: false });
+    },
+  }), { route: { model: LUNA }, runDir, worktree: runDir, handoff: plan.markdown, activity: x => events.push(x) });
   assert.equal(result.ok, true);
+  assert.match(prompts[0], /Count lines that contain non-whitespace characters/);
 });
 
 test('Pi error events distinguish quota exhaustion from generic rate limits', async t => {
   const runDir = await mkdtemp(join(tmpdir(), 'factory-quota-'));
   t.after(() => rm(runDir, { recursive: true, force: true }));
   for (const [errorMessage, quota] of [['Weekly usage limit reached', true], ['429 Too Many Requests', false]]) {
-    const result = await runPiWorker(async (cmd, args, { onLine }) => {
-      assert.equal(cmd, 'pi');
-      assert.equal(args[args.indexOf('--model') + 1], go.model);
-      assert.match(args[args.indexOf('--extension') + 1], /opencode-console.*pi-extension\.js$/);
-      onLine(JSON.stringify({ type: 'message_end', message: {
-        role: 'assistant', provider: 'opencode-go', model: 'deepseek-v4.1-flash',
-        stopReason: 'error', errorMessage,
-      } }));
-      return { code: 0 };
-    }, { route: go, runDir, worktree: runDir, handoff: 'Sample' });
+    const exec = piExec({
+      prompt: ({ reply, command, emit, provider, id }) => {
+        reply({ type: 'response', id: command.id, command: 'prompt', success: true, data: { disposition: 'started' } });
+        emit({ type: 'message_end', message: { role: 'assistant', provider, model: id, stopReason: 'error', errorMessage } });
+        emit({ type: 'agent_settled', aborted: false });
+      },
+    });
+    const result = await runPiWorker(exec, { route: go, runDir, worktree: runDir, handoff: 'Sample' });
     assert.equal(result.ok, false);
     assert.equal(result.quota, quota);
     assert.equal(result.observedModel, go.model);
+    assert.equal(exec.calls[0].args[exec.calls[0].args.indexOf('--model') + 1], go.model);
+    assert.match(exec.calls[0].args[exec.calls[0].args.indexOf('--extension') + 1], /opencode-console.*pi-extension\.js$/);
   }
 });
 
-test('real Pi stdout survives malformed content and retains only final token counts', async t => {
+test('malformed Pi content fails closed and retained usage keeps final token counts', async t => {
   const runDir = await mkdtemp(join(tmpdir(), 'factory-pi-stream-'));
   t.after(() => rm(runDir, { recursive: true, force: true }));
-  const message = {
-    role: 'assistant', provider: 'openai-codex', model: 'gpt-6-luna', stopReason: 'stop',
-  };
-  const run = content => {
-    const records = [
-      { type: 'message_update', usage: { input: 8 } },
-      { type: 'message_end', message: {
-        ...message, content, usage: { input: 12, output: 4, cacheRead: 0, cost: { total: 10 } },
-      } },
-    ];
-    const stdout = records.map(x => JSON.stringify(x)).join('\n');
-    return runPiWorker((_cmd, _args, opts) =>
-      execute(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', stdout], opts),
-    { route: { model: LUNA }, runDir, worktree: runDir, handoff: 'Sample' });
-  };
+  const run = content => runPiWorker(piExec({
+    prompt: ({ reply, command, emit, provider, id }) => {
+      reply({ type: 'response', id: command.id, command: 'prompt', success: true, data: { disposition: 'started' } });
+      emit({ type: 'message_update', usage: { input: 8 } });
+      emit({ type: 'message_end', message: {
+        role: 'assistant', provider, model: id, stopReason: 'stop', content,
+        usage: { input: 12, output: 4, cacheRead: 0, cost: { total: 10 } },
+      } });
+      emit({ type: 'agent_settled', aborted: false });
+    },
+  }), { route: { model: LUNA }, runDir, worktree: runDir, handoff: 'Sample' });
   assert.equal((await run({})).ok, false);
   const result = await run([null, { type: 'text', text: 'Done' }]);
   assert.equal(result.ok, true);
-  assert.deepEqual(result.usage.records, [{ model: LUNA, input: 12, output: 4, cacheRead: 0 }]);
+  assert.deepEqual(result.usage.records, [{ input: 12, output: 4, cacheRead: 0 }]);
 });
 
 async function fixture(t) {

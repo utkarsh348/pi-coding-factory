@@ -1,15 +1,51 @@
 import { Type } from '@earendil-works/pi-ai';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { execute, runCodex, runWorker } from './core.mjs';
-
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { execute, runPiReadOnly, runWorker } from './core.mjs';
+import { AgentRuns } from './agent-runs.mjs';
+import { planSummary } from './agent-view.mjs';
+import { attachAgentStatus, showAgents } from './agent-monitor.ts';
 import { installPlanMode } from './plan-mode.ts';
-
 import { factory } from './workflow.mjs';
 
+const examples = [
+  'Factory examples',
+  '/factory Add a dry-run option and test its output.',
+  '/factory plan --plan docs/feature.md',
+  '/factory run --prompt "Add a dry-run option and test its output."',
+  '/factory agents — browse child transcripts',
+].join('\n');
+
+function serviceToolsFor(pi: ExtensionAPI, service?: string) {
+  if (!service) return [];
+  return pi.getAllTools()
+    .filter(tool => tool.name.startsWith('mcp__' + service + '__')
+      && tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true)
+    .map(tool => tool.name);
+}
+
+async function getGoAuth(ctx: ExtensionContext) {
+  try {
+    return await ctx.modelRegistry.getProviderAuth('opencode-go');
+  } catch {
+    return undefined;
+  }
+}
+
 export default function (pi: ExtensionAPI) {
-  const planMode = installPlanMode(pi);
+  const runs = new AgentRuns();
+  const planMode = installPlanMode(pi, { runs, getGoAuth });
   const exec = execute;
   let active: AbortController | undefined;
+  let background: Promise<void> | undefined;
+
+  pi.on('session_start', async (_event, ctx) => {
+    if (ctx.hasUI) await runs.restore();
+  });
+  pi.on('session_shutdown', async () => {
+    active?.abort();
+    await background;
+  });
+
   pi.registerCommand('factory-cancel', {
     description: 'Cancel the active factory run',
     async handler(_args, ctx) {
@@ -23,8 +59,16 @@ export default function (pi: ExtensionAPI) {
     },
   });
   pi.registerCommand('factory', {
-    description: 'Plan a plain-language request, run a batch, or inspect factory status',
+    description: 'Plan a plain-language request, run a batch, browse agents, or inspect factory status',
     async handler(args, ctx) {
+      if (!args.trim()) {
+        ctx.ui.notify(examples, 'info');
+        return;
+      }
+      if (args.trim() === 'agents') {
+        await showAgents(ctx, runs);
+        return;
+      }
       if (planMode.active()) {
         ctx.ui.notify('Exit plan mode before using the batch factory command.', 'warning');
         return;
@@ -33,27 +77,34 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify('Wait for Pi to be idle before starting the factory.', 'warning');
         return;
       }
-      active = new AbortController();
-      try {
-        const report = await factory(args, {
-          cwd: ctx.cwd, signal: active.signal,
-          progress: message => ctx.ui.notify(message),
-        });
-        // Display reports as local UI output, without sending them to the model.
-        ctx.ui.notify(report);
-      } catch (error) {
+      const controller = new AbortController();
+      active = controller;
+      const detach = attachAgentStatus(ctx, runs);
+      background = factory(args, {
+        cwd: ctx.cwd, signal: controller.signal,
+        progress: message => ctx.ui.notify(message),
+        monitor: runs,
+        getGoAuth: () => getGoAuth(ctx),
+        serviceTools: service => serviceToolsFor(pi, service),
+        renderPlan: ({ tasks, checks }) => planSummary(tasks, checks).join('\n'),
+      }).then(report => ctx.ui.notify(report)).catch(error => {
         ctx.ui.notify(error instanceof Error ? error.message : 'Factory failed.', 'error');
-      } finally {
+      }).finally(() => {
+        detach();
         active = undefined;
-      }
+        background = undefined;
+      });
+      // Let the terminal accept /factory agents and /factory-cancel while work runs.
+      if (ctx.mode !== 'tui') await background;
     },
   });
   pi.registerTool({
-    name: 'coding_factory_codex', label: 'Factory Codex',
-    description: 'Delegate planning and review to Terra or read-only account integration checks to Codex Luna. Do not pass secrets.',
+    name: 'coding_factory_readonly', label: 'Factory read-only agent',
+    description: 'Delegate planning and review to Terra or read-only account integration checks to Pi Luna. Do not pass secrets.',
     parameters: Type.Object({ task: Type.String({ minLength: 1, maxLength: 8000 }), role: Type.Union([Type.Literal('plan'), Type.Literal('review'), Type.Literal('integration')]), service: Type.Optional(Type.Union([Type.Literal('vercel'), Type.Literal('supabase')])) }),
     async execute(_id, params, signal, _update, ctx) {
-      const result = await runCodex(exec, { ...params, cwd: ctx.cwd, signal });
+      const result = await runPiReadOnly(exec, { ...params, cwd: ctx.cwd, signal, monitor: runs,
+        serviceTools: serviceToolsFor(pi, params.service) });
       return { content: [{ type: 'text', text: result.text }], details: result, isError: !result.ok };
     },
   });
@@ -62,7 +113,8 @@ export default function (pi: ExtensionAPI) {
     description: 'Run one implementation task in a detached Git worktree. Review its retained diff before integration.',
     parameters: Type.Object({ task: Type.String({ minLength: 1, maxLength: 8000 }) }),
     async execute(_id, params, signal, _update, ctx) {
-      const result = await runWorker(exec, { task: params.task, cwd: ctx.cwd, signal });
+      const result = await runWorker(exec, { task: params.task, cwd: ctx.cwd, signal, monitor: runs,
+        getGoAuth: () => getGoAuth(ctx) });
       return { content: [{ type: 'text', text: result.text }], details: result, isError: !result.ok };
     },
   });

@@ -4,6 +4,7 @@ import { Text } from '@earendil-works/pi-tui';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execute, TERRA } from './core.mjs';
+import { attachAgentStatus } from './agent-monitor.ts';
 import { approvesPlan, PlanSession } from './interactive.mjs';
 
 const stateEntry = 'coding-factory-plan-state';
@@ -12,7 +13,7 @@ const planTool = 'factory_record_plan';
 const reviewTool = 'factory_review_candidate';
 const strings = Type.Array(Type.String({ minLength: 1 }));
 
-export function installPlanMode(pi: ExtensionAPI) {
+export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: any; getGoAuth?: (ctx: ExtensionContext) => Promise<string | undefined> } = {}) {
   let session: PlanSession | undefined;
   let previous: { provider?: string; model?: string; tools: string[] } | undefined;
   let background: Promise<void> | undefined;
@@ -46,7 +47,9 @@ export function installPlanMode(pi: ExtensionAPI) {
   }
 
   function makeSession(ctx: ExtensionContext) {
-    return new PlanSession({ cwd: ctx.cwd, emit: (kind, text) => event(ctx, kind, text) });
+    return new PlanSession({ cwd: ctx.cwd, monitor: runs,
+      getGoAuth: getGoAuth ? () => getGoAuth(ctx) : undefined,
+      emit: (kind, text) => event(ctx, kind, text) });
   }
 
   const isTerra = (model: ExtensionContext['model']) => model?.provider === 'openai-codex' && model.id === TERRA;
@@ -152,6 +155,7 @@ export function installPlanMode(pi: ExtensionAPI) {
         return { action: 'handled' };
       }
       const approved = session;
+      const detach = runs ? attachAgentStatus(ctx, runs) : () => {};
       const running = approved.execute();
       persist();
       configure(ctx);
@@ -163,7 +167,10 @@ export function installPlanMode(pi: ExtensionAPI) {
             display: false,
           }, { triggerTurn: true });
         }
-      }).catch(error => ctx.ui.notify(error.message, 'error')).finally(() => { background = undefined; });
+      }).catch(error => ctx.ui.notify(error.message, 'error')).finally(() => {
+        detach();
+        background = undefined;
+      });
       return { action: 'handled' };
     }
     session.plan = undefined;
@@ -209,6 +216,7 @@ export function installPlanMode(pi: ExtensionAPI) {
       const current = session;
       const abort = () => { void current.cancel(); };
       signal?.addEventListener('abort', abort, { once: true });
+      const detach = runs ? attachAgentStatus(ctx, runs) : () => {};
       try {
         if (signal?.aborted) throw Error('Review cancelled.');
         const next = await current.submitReview(params);
@@ -218,6 +226,7 @@ export function installPlanMode(pi: ExtensionAPI) {
           details: { phase: current.run.phase }, isError: current.run.phase === 'blocked',
         };
       } finally {
+        detach();
         signal?.removeEventListener('abort', abort);
       }
     },

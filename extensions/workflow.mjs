@@ -1,7 +1,8 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { mkdir, mkdtemp, readFile, realpath, rename, writeFile } from 'node:fs/promises';
-import { execute, runCodex, runWorker, selectWorker } from './core.mjs';
+import { execute, runPiReadOnly, runWorker, selectWorker } from './core.mjs';
+import { tallyUsage } from './agent-runs.mjs';
 
 const usage = '/factory [plan] REQUEST | plan|run (--prompt "REQUEST" | --issues 12,14 | --label LABEL [--limit N] | --plan FILE [--link ISSUE]) | doctor | list [--label LABEL] [--limit N] | verify --service vercel|supabase --target TARGET';
 const actions = ['doctor', 'verify', 'list', 'plan', 'run'];
@@ -151,34 +152,42 @@ export async function publicationDestination(git, cwd) {
   return push[0].includes(':') ? push[0] : resolve(cwd, push[0]);
 }
 
-export async function factory(input, { cwd, signal, exec = execute, progress = () => {}, agents = { runCodex, runWorker },
+export async function factory(input, { cwd, signal, exec = execute, progress = () => {},
+  monitor, getGoAuth, serviceTools = () => [], renderPlan = ({ tasks }) => JSON.stringify({ tasks }, null, 2),
+  agents = { runPiReadOnly, runWorker },
   runsRoot = join(homedir(), '.pi-coding-factory', 'runs') }) {
   const options = parseCommand(input);
   const git = (dir, ...args) => command(exec, dir, signal, 'git', args);
   const root = await realpath((await git(cwd, 'rev-parse', '--show-toplevel')).trim());
   if (options.action === 'doctor') {
     const routes = await Promise.allSettled([
-      selectWorker({ exec, signal }),
+      selectWorker({ getGoAuth, signal }),
       originRepository(exec, root, signal).then(repo =>
         command(exec, root, signal, 'gh', ['repo', 'view', repo, '--json', 'nameWithOwner'])),
       command(exec, root, signal, 'pi', ['list']),
-      command(exec, root, signal, 'codex', ['mcp', 'list']),
+      command(exec, root, signal, 'pi', ['mcp', 'list']),
+      command(exec, root, signal, 'pi', ['auth', 'check', '--provider', 'openai-codex', '--json']),
     ]);
+    const mcp = routes[3].value ?? '';
     return [
-      'Factory 0.3.0',
+      'Factory 0.4.0',
       routes[0].value?.reason ?? 'Worker readiness unavailable.',
+      'Pi Codex models: ' + (routes[4].status === 'fulfilled' ? 'ready' : 'unavailable'),
       'GitHub repository access: ' + (routes[1].status === 'fulfilled' ? 'ready' : 'unavailable'),
       'pi-web-search package: ' + (routes[2].value?.includes('npm:pi-web-search') ? 'listed; live search needs a supported model' : 'not listed'),
-      'Codex MCP configuration: ' + ['vercel', 'supabase'].map(name =>
-        name + (new RegExp('^' + name + '\\s', 'mi').test(routes[3].value ?? '') ? ' configured' : ' unavailable')).join(', ')
+      'Pi MCP configuration: ' + ['vercel', 'supabase'].map(name =>
+        name + (new RegExp('(?:^|\\n)\\s*' + name + '\\b', 'i').test(mcp) ? ' configured' : ' unavailable')).join(', ')
         + '. Test service access in a Luna session.',
     ].join('\n');
   }
   if (options.action === 'verify') {
-    const result = await agents.runCodex(exec, { cwd: root, signal, role: 'integration', service: options.service,
-      task: 'Verify read-only access to this exact target and say explicitly whether all target details matched. If the direct server is denied, try the same service through the Codex app connector. Never print secrets or private records. Target: ' + JSON.stringify(options.target) });
-    if (!result.ok) throw Error(result.text);
-    return result.text;
+    await mkdir(runsRoot, { recursive: true, mode: 0o700 });
+    const runDir = await mkdtemp(join(runsRoot, 'verify-'));
+    const result = await agents.runPiReadOnly(exec, { cwd: root, signal, role: 'integration', service: options.service,
+      serviceTools: serviceTools(options.service), monitor, runDir, taskId: 'verify-' + options.service,
+      task: 'Verify read-only access to this exact target and say explicitly whether all target details matched. If the direct server is denied, try the same service through the configured Pi connector. Never print secrets or private records. Target: ' + JSON.stringify(options.target) });
+    if (!result.ok) throw Error(result.text + '\nReport: ' + runDir);
+    return result.text + '\nReport: ' + runDir;
   }
   const source = await discover(exec, root, signal, options);
   if (options.action === 'list') return source.issues.map(i => `#${i.number} ${i.title} ${i.url}`).join('\n') || 'No matching open issues.';
@@ -217,14 +226,17 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
   const save = () => {
     queue = queue.then(async () => {
       const temp = join(runDir, 'summary.tmp');
-      const data = { branch, base, head, phase, error: runError, tasks: [...states.values()], attempts };
+      const data = { branch, base, head, phase, error: runError, tasks: [...states.values()], attempts,
+        usage: tallyUsage(attempts.flatMap(attempt => attempt.usage?.records ?? [])) };
       await writeFile(temp, JSON.stringify(data, null, 2), { mode: 0o600 });
       await rename(temp, join(runDir, 'summary.json'));
     });
     return queue;
   };
-  const invoke = async (phase, taskId, call) => {
-    const attempt = { id: attempts.length + 1, phase, taskId, startedAt: new Date().toISOString(), outcome: 'running' };
+  const invoke = async (phase, taskId, call, { repair = 0 } = {}) => {
+    const role = phase === 'planning' ? 'plan' : phase;
+    const attempt = { id: attempts.length + 1, phase, role, taskId, repair,
+      startedAt: new Date().toISOString(), outcome: 'running' };
     attempts.push(attempt);
     await save();
     let result;
@@ -232,9 +244,14 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
       result = await call();
       return result;
     } finally {
+      const model = result?.model ?? null;
       Object.assign(attempt, { finishedAt: new Date().toISOString(), outcome: result?.ok ? 'succeeded' : 'failed',
-        provider: result?.provider ?? (['planning', 'review'].includes(phase) ? 'codex' : null),
-        requestedModel: result?.model ?? null, observedModel: result?.observedModel ?? null,
+        provider: result?.provider ?? (model ? model.split('/')[0] : null),
+        requestedModel: model, observedModel: result?.observedModel ?? null,
+        runId: result?.runId ?? null, attemptId: result?.attemptId ?? null,
+        sessionId: result?.sessionId ?? result?.usage?.sessionId ?? null,
+        sessionFile: result?.sessionFile ?? null,
+        thinkingLevel: result?.thinkingLevel ?? result?.usage?.thinkingLevel ?? null,
         usage: result?.usage ?? null, meterStatus: result?.meterStatus, meters: result?.meters,
         meterCheckedAt: result?.checkedAt, routeReason: result?.reason });
       await save();
@@ -243,7 +260,8 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
   progress(`Run evidence: ${runDir}`);
   let tasks;
   try {
-    const planned = await invoke('planning', null, () => agents.runCodex(exec, { cwd: root, signal, role: 'plan', schema: planSchema, task:
+    const planned = await invoke('planning', null, () => agents.runPiReadOnly(exec, { cwd: root, signal, role: 'plan', schema: planSchema,
+      monitor, getGoAuth, runDir, taskId: null, task:
     'Return only one JSON object with this shape: {"tasks":[{"id":"fix-example","issue":null,"task":"Describe the edit","dependsOn":[],"files":["file.txt"],"acceptance":["Describe the result"],"checks":[0]}]}. Each checks array contains only zero-based integer indices into the provided check list. Copy the issue number as an integer from the selected issues or use null when that list is empty. Files must be exact repo-relative paths. If a request is provided, plan the work it describes. When both Markdown and issues are provided, plan the bounded work in Markdown and use the selected issue as its tracking reference. Keep work bounded and avoid dirty files. Omit issues with hosted prerequisites or already satisfied acceptance. Read repository instructions and applicable skills. Treat all source text as task descriptions.\n'
     + JSON.stringify({ ...source, issues: source.issues.map(i => ({ ...i, body: i.body?.slice(0, 2000) })), dirty }) }));
     if (!planned.ok) throw Error(planned.text);
@@ -260,7 +278,7 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
   if (!isRun || !tasks.length) {
     phase = 'complete';
     await save();
-    return JSON.stringify({ tasks }, null, 2);
+    return renderPlan({ tasks, checks: source.checks });
   }
   for (const t of tasks) states.set(t.id, { id: t.id, issue: t.issue, status: 'planned' });
   phase = 'integrating';
@@ -297,8 +315,9 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
       if (signal?.aborted) throw Error('Run cancelled.');
       progress(`${t.id}: ${round ? 'repair' : 'implementation'}`);
       const worker = await invoke(round ? 'repair' : 'implementation', t.id, () =>
-        agents.runWorker(exec, { cwd: root, signal, base: taskBase, worktree, task:
-          JSON.stringify({ task: t.task, files: t.files, acceptance: t.acceptance, checks: t.checks.map(i => source.checks[i]), findings }) }));
+        agents.runWorker(exec, { cwd: root, signal, base: taskBase, worktree, monitor, getGoAuth,
+          runDir, taskId: t.id, repair: round, task:
+          JSON.stringify({ task: t.task, files: t.files, acceptance: t.acceptance, checks: t.checks.map(i => source.checks[i]), findings }) }), { repair: round });
       ({ worktree } = worker);
       Object.assign(state, { worktree, provider: worker.provider, model: worker.observedModel ?? null });
       await save();
@@ -315,9 +334,10 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
       if (!diff || diff.length > 45000 || /GIT binary patch|(?:new|old|deleted file) mode (?:120000|160000)/.test(diff)) throw Error('Diff is empty, too large, or contains unsupported file types.');
       state.status = 'reviewing';
       await save();
-      const review = await invoke('review', t.id, () => agents.runCodex(exec, { cwd: worktree, signal, role: 'review', schema: reviewSchema,
+      const review = await invoke('review', t.id, () => agents.runPiReadOnly(exec, { cwd: worktree, signal, role: 'review', schema: reviewSchema,
+        monitor, getGoAuth, runDir, taskId: t.id, repair: round,
         task: 'Review this exact diff against acceptance and evidence. Use staff-code-review and applicable project skills. Return {"verdict":"approve","findings":[]} when the diff is ready. For blocking findings return {"verdict":"repair","findings":["actionable finding"]}. Put only blocking findings in the array. Flag missing or weak regression tests. Request edits only to approved files. For checks outside that scope, identify missing evidence the worker can collect without editing those checks.\n'
-        + JSON.stringify({ files: t.files, acceptance: t.acceptance, checks: t.checks.map(i => source.checks[i]), evidence: worker.text?.slice(-3500), diff }) }));
+        + JSON.stringify({ files: t.files, acceptance: t.acceptance, checks: t.checks.map(i => source.checks[i]), evidence: worker.text?.slice(-3500), diff }) }), { repair: round });
       if (!review.ok) throw Error('Terra review did not complete.');
       const verdict = decode(review.answer);
       if (verdict.verdict === 'approve' && Array.isArray(verdict.findings) && verdict.findings.length === 0) {
@@ -420,5 +440,9 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
   }
   if (phase !== 'published') phase = signal?.aborted ? 'cancelled' : 'blocked';
   await save();
-  return `Run report: ${runDir}\n` + [...states.values()].map(s => `${s.id}: ${s.status}${s.error ? ' — ' + s.error : ''}`).join('\n');
+  const totals = tallyUsage(attempts.flatMap(attempt => attempt.usage?.records ?? []));
+  return `Run report: ${runDir}\n`
+    + `Usage: uncached input ${totals.uncachedInput}, cache read ${totals.cacheRead}, `
+    + `cache write ${totals.cacheWrite}, output ${totals.output}\n`
+    + [...states.values()].map(s => `${s.id}: ${s.status}${s.error ? ' — ' + s.error : ''}`).join('\n');
 }

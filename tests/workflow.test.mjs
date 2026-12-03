@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { execute, runCodex } from '../extensions/core.mjs';
+import { execute } from '../extensions/core.mjs';
 import { factory, parseCommand, validatePlan } from '../extensions/workflow.mjs';
 
 test('command parsing rejects ambiguous selectors and validates safe plan paths and dependencies', () => {
@@ -37,18 +37,6 @@ test('natural language defaults to a plan and execution requires an explicit sel
   assert.throws(() => parseCommand('plan ' + 'x'.repeat(32001)), /32,000/);
 });
 
-test('zero exit with a failed or incomplete turn is not success, and Vercel requires an MCP event', async () => {
-  const message = { type: 'item.completed', item: { type: 'agent_message', text: 'Everything worked' } };
-  const completed = { type: 'turn.completed' };
-  const call = { type: 'item.completed', item: { type: 'mcp_tool_call', server: 'vercel', tool: 'get_deployment', status: 'completed' } };
-  const exec = (...events) => async () => ({ code: 0, stdout: events.map(event => JSON.stringify(event)).join('\n') });
-  const req = { task: 'Inspect Preview', cwd: '/fixture', service: 'vercel' };
-  assert.equal((await runCodex(exec(message, call), req)).ok, false);
-  assert.equal((await runCodex(exec(message, completed), req)).ok, false);
-  assert.equal((await runCodex(exec(message, { type: 'turn.failed' }, completed, call), req)).ok, false);
-  assert.equal((await runCodex(exec(message, completed, call), req)).ok, true);
-});
-
 test('noninteractive child receives EOF, and a running child can be cancelled', async () => {
   const e = await execute(process.execPath, ['-e', 'process.stdin.resume(); process.stdin.on("end",()=>console.log("closed"))']);
   assert.equal(e.stdout.trim(), 'closed');
@@ -61,7 +49,8 @@ test('noninteractive child receives EOF, and a running child can be cancelled', 
 });
 
 for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
-  'destination moves', 'multiple push URLs', 'metered worker failure', 'fifth repair approves', 'repair limit reached']) {
+  'destination moves', 'multiple push URLs', 'metered worker failure', 'fifth repair approves',
+  'repair limit reached', 'invalid verdict']) {
   test(`workflow publication: ${mode}`, async () => {
     const dir = await mkdtemp(join(tmpdir(), 'factory-workflow-test-'));
     const repo = join(dir, 'repo'), remote = join(dir, 'remote'), runsRoot = join(dir, 'runs');
@@ -109,7 +98,7 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
       const worktrees = new Set();
       let repairs = 0, reviews = 0, comments = 0;
       const agents = {
-        async runCodex(_exec, { role, task }) {
+        async runPiReadOnly(_exec, { role, task }) {
           if (role === 'plan') {
             if (natural) assert.ok(task.includes(JSON.stringify(prompt)));
             if (mode === 'multiple push URLs') {
@@ -121,6 +110,7 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
           assert.match(task, /diff --git/);
           assert.match(task, /Request edits only to approved files/);
           reviews++;
+          if (mode === 'invalid verdict') return { ok: true, answer: '{"verdict":"maybe","findings":[]}', model: 'planner' };
           if (natural && (repairs < 5 || mode === 'repair limit reached')) {
             return { ok: true, answer: JSON.stringify({ verdict: 'repair', findings: ['Repair ' + (repairs + 1)] }) };
           }
@@ -137,7 +127,7 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
           started.push(files[0]);
           if (mode === 'metered worker failure') {
             return { ok: false, worktree, model: 'fixture', usage: {
-              source: 'codex-json', sessionId: 'failed-fixture', records: [{ input_tokens: 11, output_tokens: 0 }],
+              source: 'pi-json', sessionId: 'failed-fixture', records: [{ input: 11, output: 0 }],
             } };
           }
           if (findings) {
@@ -173,6 +163,12 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
       const context = { cwd: repo, agents, exec, runsRoot };
       if (mode === 'fifth repair approves') {
         assert.deepEqual(JSON.parse(await factory('plan ' + prompt, context)), { tasks });
+        assert.equal(await factory('plan ' + prompt, {
+          ...context, renderPlan: ({ tasks, checks }) => {
+            assert.ok(checks[0].length);
+            return 'Plan · ' + tasks[0].id;
+          },
+        }), 'Plan · first');
         assert.deepEqual(started, []);
         assert.equal(await git(remote, 'rev-parse', 'feature'), base);
       }
@@ -215,11 +211,12 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
         if (['destination moves', 'multiple push URLs'].includes(mode)) {
           assert.equal(await git(otherRemote, 'rev-parse', 'feature'), base);
         }
+        if (mode === 'invalid verdict') assert.match(report, /Invalid Terra review verdict/);
         if (mode === 'metered worker failure') {
           const summary = JSON.parse(await readFile(join(runsRoot, (await readdir(runsRoot))[0], 'summary.json'), 'utf8'));
           assert.equal(summary.attempts.length, 2);
           assert.equal(summary.attempts[1].outcome, 'failed');
-          assert.deepEqual(summary.attempts[1].usage.records, [{ input_tokens: 11, output_tokens: 0 }]);
+          assert.deepEqual(summary.attempts[1].usage.records, [{ input: 11, output: 0 }]);
           assert.equal(reviews, 0);
         }
       }

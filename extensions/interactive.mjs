@@ -12,9 +12,9 @@ export function approvesPlan(text) {
 const fingerprint = value => createHash('sha256').update(value).digest('hex');
 
 export class PlanSession {
-  constructor({ cwd, exec = execute, worker = runPiWorker, route = selectWorker,
+  constructor({ cwd, exec = execute, worker = runPiWorker, route = selectWorker, getGoAuth, monitor,
     runsRoot = join(homedir(), '.pi-coding-factory', 'runs'), emit = () => {} }) {
-    Object.assign(this, { cwd, exec, worker, route, runsRoot, emit });
+    Object.assign(this, { cwd, exec, worker, route, getGoAuth, monitor, runsRoot, emit });
     this.revision = 0;
   }
 
@@ -116,15 +116,18 @@ export class PlanSession {
     const handoff = JSON.stringify({ ...plan, checks, findings, previousChecks: this.run.candidate?.checks }, null, 2);
     await writeFile(join(dir, `handoff-${this.run.repairs}.json`), handoff, { mode: 0o600 });
     const luna = { provider: 'openai-codex', model: LUNA, reason: 'Go allowance was exhausted during this run.' };
-    let route = this.run.goExhausted ? luna : await this.route({ exec: this.exec, signal });
+    let route = this.run.goExhausted ? luna : await this.route({ signal, getGoAuth: this.getGoAuth });
     if (route.provider === 'codex') route = { ...route, provider: 'openai-codex', model: LUNA };
     const launch = async route => {
       signal.throwIfAborted();
       await this.save('implementing', { route });
       this.emit('worker', `${route.model}\n${route.reason}\n\n${handoff}`);
       const result = await this.worker(this.exec, { route, handoff, worktree, runDir: dir, signal,
-        activity: message => this.emit('activity', message) });
+        monitor: this.monitor, taskId: 'plan-' + (this.run.plan.revision ?? 0),
+        repair: this.run.repairs, activity: message => this.emit('activity', message) });
       const observedModel = result.observedModel ?? 'No model event received';
+      await this.save('implementing', { sessionId: result.sessionId, sessionFile: result.sessionFile,
+        observedModel: result.observedModel });
       this.emit('worker result', `${observedModel}\n${result.text ?? 'Worker stopped before completing.'}`);
       return result;
     };
