@@ -66,7 +66,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       if (args.trim() === 'agents') {
-        await showAgents(ctx, runs);
+        await showAgents(ctx, runs, pi.getAllTools());
         return;
       }
       if (planMode.active()) {

@@ -2,29 +2,13 @@ import { mkdir, mkdtemp, open, readdir, readFile, rename, writeFile } from 'node
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import {
+  MAX_ENTRIES, MAX_TEXT, MAX_TOOL_OUTPUT, limitOutput, limitText,
+  mergeToolResult, messageEntries, sessionTrace,
+} from './agent-view.mjs';
 
-const MAX_LINES = 300;
 const MAX_BYTES = 256 * 1024;
 const clean = text => String(text ?? '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
-
-function partText(part) {
-  if (part?.type === 'text') return clean(part.text).slice(-8000);
-  if (part?.type === 'toolCall') return 'Tool · ' + clean(part.name);
-  return '';
-}
-
-function messageLines(message) {
-  if (message?.role === 'toolResult') {
-    const output = Array.isArray(message.content) ? message.content
-      .filter(part => part?.type === 'text').map(part => part.text).join('\n') : '';
-    return [`Tool result · ${message.toolName}`, clean(output).slice(-4000)];
-  }
-  if (message?.role !== 'assistant' || !Array.isArray(message.content)) return [];
-  return message.content.flatMap(part => {
-    const text = partText(part);
-    return text ? [text] : [];
-  });
-}
 
 export const tokenKeys = ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens', 'reasoning'];
 
@@ -35,6 +19,14 @@ export function tallyUsage(records = []) {
   }
   totals.uncachedInput = totals.input;
   return totals;
+}
+
+function cloneTrace(trace = []) {
+  try { return structuredClone(trace); } catch { return JSON.parse(JSON.stringify(trace)); }
+}
+
+function emptyTruncation() {
+  return { entries: 0, content: false, file: false };
 }
 
 export class AgentRuns {
@@ -56,7 +48,10 @@ export class AgentRuns {
   }
 
   snapshot() {
-    return this.attempts.map(attempt => ({ ...attempt, lines: [...attempt.lines] }));
+    return this.attempts.map(attempt => {
+      const { stream, seq, sessionWrite, ...rest } = attempt;
+      return { ...rest, trace: cloneTrace(attempt.trace), traceTruncated: { ...attempt.traceTruncated } };
+    });
   }
 
   async start({ runDir, cwd, model, role, taskId, repair }) {
@@ -68,7 +63,8 @@ export class AgentRuns {
       taskId: taskId ?? null, repair: Number.isInteger(repair) ? repair : 0,
       requestedModel: model, observedModel: undefined, sessionId: undefined, sessionFile: undefined,
       thinkingLevel: undefined, startedAt: Date.now(), finishedAt: undefined,
-      status: 'running', latest: 'Starting Pi', usage: undefined, lines: [], draft: '' };
+      status: 'running', latest: 'Starting Pi', usage: undefined,
+      trace: [], traceTruncated: emptyTruncation(), seq: 0, stream: undefined };
     await this.save(a);
     this.attempts.push(a);
     this.onRun(runDir);
@@ -77,7 +73,7 @@ export class AgentRuns {
   }
 
   save(attempt) {
-    const { lines, draft, sessionWrite, ...snapshot } = attempt;
+    const { trace, traceTruncated, seq, stream, sessionWrite, ...snapshot } = attempt;
     const path = join(attempt.runDir, 'agent-' + attempt.id + '.json');
     return writeFile(path + '.tmp', JSON.stringify(snapshot, null, 2), { mode: 0o600 })
       .then(() => rename(path + '.tmp', path));
@@ -91,21 +87,150 @@ export class AgentRuns {
     this.changed();
   }
 
+  trimTrace(attempt) {
+    const dropped = Math.max(0, attempt.trace.length - MAX_ENTRIES);
+    if (dropped) {
+      attempt.trace = attempt.trace.slice(-MAX_ENTRIES);
+      attempt.traceTruncated.entries += dropped;
+    }
+  }
+
+  pushTrace(attempt, entries) {
+    attempt.trace.push(...entries);
+    for (const entry of entries) if (entry.truncated) attempt.traceTruncated.content = true;
+    this.trimTrace(attempt);
+  }
+
+  findTool(attempt, toolCallId) {
+    if (!toolCallId) return undefined;
+    return attempt.trace.find(entry => entry.kind === 'tool' && entry.toolCallId === String(toolCallId));
+  }
+
+  startAssistant(attempt, message = {}) {
+    if (attempt.stream) attempt.stream.entry.streaming = false;
+    const key = `live-${attempt.seq++}`;
+    const limited = limitText(typeof message.content === 'string' ? message.content : '');
+    const entry = {
+      kind: 'message', role: 'assistant', key, timestamp: Date.now(),
+      message: { role: 'assistant', content: [{ type: 'text', text: limited.text }] },
+      streaming: true, truncated: limited.truncated,
+    };
+    this.pushTrace(attempt, [entry]);
+    attempt.stream = { key, entry };
+    attempt.latest = 'Responding';
+  }
+
+  finishAssistant(attempt, message) {
+    const stream = attempt.stream;
+    const streamIndex = stream ? attempt.trace.findIndex(entry => entry.key === stream.key) : -1;
+    const streamText = stream ? stream.entry.message.content[0].text : '';
+    const entries = messageEntries(message, { seq: attempt.seq++ });
+    let prepared = entries.filter(entry => entry.kind !== 'tool-result');
+    if (!prepared.some(entry => entry.kind === 'message') && streamText.trim()) {
+      prepared = [stream.entry, ...prepared];
+    }
+    for (const entry of prepared) entry.streaming = false;
+    if (streamIndex >= 0) attempt.trace.splice(streamIndex, 1);
+
+    const keep = [];
+    for (const entry of prepared) {
+      if (entry.kind === 'tool') {
+        const existing = this.findTool(attempt, entry.toolCallId);
+        if (existing) {
+          existing.args = entry.args;
+          existing.toolName = entry.toolName;
+          continue;
+        }
+      }
+      keep.push(entry);
+    }
+    const at = streamIndex >= 0 ? Math.min(streamIndex, attempt.trace.length) : attempt.trace.length;
+    attempt.trace.splice(at, 0, ...keep);
+    for (const entry of keep) if (entry.truncated) attempt.traceTruncated.content = true;
+    this.trimTrace(attempt);
+    attempt.stream = undefined;
+  }
+
   event(attempt, event) {
     if (!attempt) return;
-    if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
-      attempt.draft = (attempt.draft + clean(event.assistantMessageEvent.delta)).slice(-8000);
-      attempt.latest = 'Responding';
-    } else if (event.type === 'message_end') {
-      attempt.lines.push(...messageLines(event.message));
-      attempt.lines = attempt.lines.slice(-MAX_LINES);
-      if (event.message?.role === 'assistant') attempt.draft = '';
-    } else if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') {
-      attempt.latest = clean(event.toolName) + (event.type === 'tool_execution_start' ? ' · running'
-        : event.isError ? ' · failed' : ' · finished');
-    } else if (event.type === 'compaction_start') {
+    const type = event.type;
+    if (type === 'message_start') {
+      if (event.message?.role === 'assistant') this.startAssistant(attempt, event.message);
+    } else if (type === 'message_update') {
+      const update = event.assistantMessageEvent ?? {};
+      if (update.type === 'text_delta') {
+        if (!attempt.stream) this.startAssistant(attempt, event.message ?? {});
+        const entry = attempt.stream.entry;
+        const next = limitText(clean(entry.message.content[0].text + clean(update.delta)), MAX_TEXT);
+        entry.message.content[0].text = next.text;
+        entry.truncated = entry.truncated || next.truncated;
+        attempt.latest = 'Responding';
+      } else if (update.type === 'toolcall_end' && update.toolCall) {
+        const call = update.toolCall;
+        if (!this.findTool(attempt, call.id)) {
+          const entries = messageEntries({ role: 'assistant', content: [call] }, { seq: attempt.seq++ });
+          this.pushTrace(attempt, entries);
+        }
+      } else if (update.type === 'toolcall_start' || update.type === 'toolcall_delta') {
+        attempt.latest = 'Preparing tool';
+      }
+    } else if (type === 'message_end') {
+      const message = event.message ?? {};
+      if (message.role === 'assistant') {
+        this.finishAssistant(attempt, message);
+      } else if (message.role === 'toolResult' || message.role === 'tool') {
+        mergeToolResult(attempt.trace, message);
+        attempt.traceTruncated.content ||= Boolean(attempt.trace.at(-1)?.truncated);
+      } else {
+        const entries = messageEntries(message, { seq: attempt.seq++ });
+        if (entries.length) this.pushTrace(attempt, entries);
+      }
+    } else if (type === 'tool_execution_start') {
+      let entry = this.findTool(attempt, event.toolCallId);
+      if (!entry) {
+        entry = {
+          kind: 'tool', key: `live-tool-${attempt.seq++}`, toolCallId: String(event.toolCallId ?? 'unknown'),
+          toolName: clean(event.toolName ?? 'unknown'), args: event.args ?? {}, status: 'running',
+          startedAt: Date.now(), timestamp: Date.now(),
+        };
+        this.pushTrace(attempt, [entry]);
+      } else {
+        entry.status = 'running';
+        entry.startedAt = entry.startedAt ?? Date.now();
+        if (event.args !== undefined) entry.args = event.args;
+      }
+      attempt.latest = clean(event.toolName) + ' · running';
+    } else if (type === 'tool_execution_update') {
+      const entry = this.findTool(attempt, event.toolCallId);
+      if (entry) {
+        const raw = event.partialResult ?? event.delta ?? '';
+        const text = typeof raw === 'string' ? raw
+          : Array.isArray(raw?.content) ? raw.content
+            .filter(part => part?.type === 'text').map(part => part.text).join('\n')
+          : typeof raw?.text === 'string' ? raw.text : '';
+        const partial = limitOutput(text, MAX_TOOL_OUTPUT);
+        entry.partialOutput = partial.text;
+        entry.truncated = entry.truncated || partial.truncated;
+        if (partial.truncated) attempt.traceTruncated.content = true;
+        entry.status = 'running';
+      }
+      attempt.latest = clean(event.toolName) + ' · running';
+    } else if (type === 'tool_execution_end') {
+      const entry = this.findTool(attempt, event.toolCallId);
+      if (entry) {
+        const result = event.result ?? { content: [], isError: event.isError === true };
+        const duration = Number.isFinite(event.durationMs) ? event.durationMs
+          : Number.isFinite(entry.startedAt) ? Date.now() - entry.startedAt : undefined;
+        mergeToolResult(attempt.trace, {
+          ...result, toolCallId: entry.toolCallId, toolName: entry.toolName,
+          isError: event.isError === true || result.isError === true, durationMs: duration,
+        });
+        if (result.truncated) attempt.traceTruncated.content = true;
+      }
+      attempt.latest = clean(event.toolName) + (event.isError ? ' · failed' : ' · finished');
+    } else if (type === 'compaction_start') {
       attempt.latest = 'Compacting · ' + clean(event.reason ?? 'context');
-    } else if (event.type === 'compaction_end') {
+    } else if (type === 'compaction_end') {
       attempt.latest = event.aborted ? 'Compaction aborted' : 'Compacted';
     } else return;
     this.changed();
@@ -118,6 +243,18 @@ export class AgentRuns {
     Object.assign(attempt, { status: cancelled ? 'cancelled' : complete ? 'finished' : 'failed',
       finishedAt: Date.now(), observedModel: observedModel ?? attempt.observedModel,
       usage, latest: error || (complete ? 'Finished' : 'Stopped') });
+    if (attempt.sessionFile) {
+      const restored = await readTrace(attempt.sessionFile).catch(() => undefined);
+      if (restored?.entries.length) {
+        attempt.trace = restored.entries;
+        attempt.traceTruncated = restored.truncated;
+        attempt.stream = undefined;
+      }
+    }
+    if (attempt.stream) {
+      attempt.stream.entry.streaming = false;
+      attempt.stream = undefined;
+    }
     this.changed();
     await this.save(attempt);
   }
@@ -133,8 +270,11 @@ export class AgentRuns {
           const a = JSON.parse(await readFile(join(dir, name), 'utf8'));
           if (byId.has(a.id) || a.runDir !== dir) continue;
           a.status = a.status === 'running' ? 'interrupted' : a.status;
-          a.lines = await loadTranscript(a.sessionFile);
-          a.draft = '';
+          const restored = await readTrace(a.sessionFile);
+          a.trace = restored.entries;
+          a.traceTruncated = restored.truncated;
+          a.seq = 0;
+          a.stream = undefined;
           byId.set(a.id, a);
         } catch { /* A partial or removed record is unavailable. */ }
       }
@@ -145,22 +285,30 @@ export class AgentRuns {
   }
 }
 
-async function loadTranscript(path) {
-  if (!path) return [];
+// Read the bounded tail of a Pi session and rebuild its ordered trace.
+export async function readTrace(path) {
+  const empty = { entries: [], truncated: emptyTruncation() };
+  if (!path) return empty;
   let file;
-  try { file = await open(path, 'r'); } catch { return []; }
+  try { file = await open(path, 'r'); } catch { return empty; }
   try {
     const { size } = await file.stat();
     const start = Math.max(0, size - MAX_BYTES);
     const buffer = Buffer.alloc(size - start);
     const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
-    const rows = buffer.toString('utf8', 0, bytesRead).split('\n').slice(start ? 1 : 0);
-    return rows.flatMap(line => {
+    const text = buffer.toString('utf8', 0, bytesRead);
+    // A truncated file can begin mid-row; drop that partial first line.
+    const lines = text.split('\n');
+    const rows = (start ? lines.slice(1) : lines).flatMap(line => {
+      if (!line.trim()) return [];
       try {
-        const entry = JSON.parse(line);
-        return entry?.type === 'message' ? messageLines(entry.message) : [];
+        const row = JSON.parse(line);
+        return row && typeof row === 'object' ? [row] : [];
       } catch { return []; }
-    }).slice(-MAX_LINES);
+    }).filter(row => row.type === 'message' || row.message || row.role);
+    const rebuilt = sessionTrace(rows);
+    rebuilt.truncated.file = start > 0;
+    return rebuilt;
   } finally {
     await file.close();
   }

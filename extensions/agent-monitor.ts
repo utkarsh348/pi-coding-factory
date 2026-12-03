@@ -1,12 +1,18 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth } from '@earendil-works/pi-tui';
-import { attemptDetail, attemptSummary, moveSelection, reportLines, scrollTranscript, statusLine, transcriptWindow, widgetLines } from './agent-view.mjs';
+import {
+  AgentBrowser, attemptSummary, reportLines, statusLine, widgetLines,
+} from './agent-view.mjs';
+import { AgentTranscriptView } from './agent-transcript.ts';
 
 type Attempt = {
   id: string; runId?: string; runDir?: string; role: string; taskId?: string | null; repair?: number;
-  requestedModel?: string; observedModel?: string; status: string; startedAt: number; finishedAt?: number;
-  latest?: string; lines?: string[]; draft?: string; sessionId?: string; sessionFile?: string;
+  cwd?: string; requestedModel?: string; observedModel?: string; status: string; startedAt: number;
+  finishedAt?: number; latest?: string; sessionId?: string; sessionFile?: string;
+  trace?: any[]; traceTruncated?: { entries?: number; content?: boolean; file?: boolean };
 };
+
+type ToolInfo = { name: string; renderCall?: unknown; renderResult?: unknown };
 
 type Runs = {
   snapshot(): Attempt[];
@@ -56,23 +62,7 @@ function listLines(attempts: Attempt[], selected: number, theme: any, width: num
   return lines.map(line => truncateToWidth(line, width));
 }
 
-function transcriptView(attempt: Attempt, theme: any, width: number, follow: boolean, scroll: number) {
-  const view = transcriptWindow(attempt, width, 18, follow ? Infinity : scroll);
-  const position = view.following ? 'live · following' : `↑ ${view.maxScroll - view.offset} earlier`;
-  const lines = [
-    theme.fg('accent', `${attempt.role}${attempt.taskId ? ' · ' + attempt.taskId : ''} · ${attempt.status}`),
-    dim(theme, attemptSummary(attempt)),
-    dim(theme, attemptDetail(attempt)),
-    dim(theme, position),
-    '',
-    ...view.lines,
-    '',
-    dim(theme, '↑/↓ scroll · Esc back · transcript is read-only'),
-  ];
-  return { lines: lines.map(line => truncateToWidth(line, width)), view };
-}
-
-export async function showAgents(ctx: ExtensionContext, runs: Runs) {
+export async function showAgents(ctx: ExtensionContext, runs: Runs, tools: ToolInfo[] = []) {
   await runs.restore();
   const attempts = runs.snapshot();
   if (!attempts.length) {
@@ -85,14 +75,9 @@ export async function showAgents(ctx: ExtensionContext, runs: Runs) {
   }
 
   await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
-    let mode: 'list' | 'transcript' = 'list';
-    const running = attempts.findIndex(attempt => attempt.status === 'running');
-    let selected = running >= 0 ? running : attempts.length - 1;
-    let activeId: string | undefined;
-    let follow = true;
-    let scroll = 0;
-    let lastMax = 0;
-    let lastOffset = 0;
+    const browser = new AgentBrowser(runs);
+    browser.selectFirst();
+    let view: AgentTranscriptView | undefined;
     let cachedWidth: number | undefined;
     let cachedLines: string[] | undefined;
 
@@ -100,72 +85,75 @@ export async function showAgents(ctx: ExtensionContext, runs: Runs) {
       cachedWidth = undefined;
       cachedLines = undefined;
     };
-    const unsubscribe = runs.subscribe(() => {
+    const unsubscribe = browser.subscribe(() => {
       invalidate();
       try { tui.requestRender(); } catch { /* The run continues after the view closes. */ }
     });
-    const active = () => runs.snapshot().find(attempt => attempt.id === activeId);
+    browser.attach();
 
     return {
       render(width: number): string[] {
         if (cachedLines && cachedWidth === width) return cachedLines;
-        const list = runs.snapshot();
-        if (mode === 'list') {
-          if (selected >= list.length) selected = Math.max(0, list.length - 1);
-          cachedLines = listLines(list, selected, theme, width);
+        const list = browser.attempts();
+        if (browser.mode === 'list' || !list.length) {
+          if (!list.length && browser.mode !== 'list') browser.back();
+          if (browser.selected >= list.length) browser.selected = Math.max(0, list.length - 1);
+          cachedLines = listLines(list, browser.selected, theme, width);
         } else {
-          const attempt = active();
+          const attempt = browser.activeAttempt();
           if (!attempt) {
-            mode = 'list';
-            cachedLines = listLines(list, selected, theme, width);
+            browser.back();
+            cachedLines = listLines(list, browser.selected, theme, width);
           } else {
-            const view = transcriptView(attempt, theme, width, follow, scroll);
-            lastMax = view.view.maxScroll;
-            lastOffset = view.view.offset;
-            cachedLines = view.lines;
+            if (!view || view.attemptId !== attempt.id) {
+              view = new AgentTranscriptView({ tui, theme, keybindings, attempt, tools });
+            }
+            view.update(attempt);
+            cachedLines = view.render(width, { follow: browser.follow, scroll: browser.scroll });
+            browser.noteViewport(view.viewport);
           }
         }
         cachedWidth = width;
         return cachedLines;
       },
       handleInput(data: string): void {
-        const list = runs.snapshot();
-        if (mode === 'list') {
+        if (browser.mode === 'list') {
           if (keybindings.matches(data, 'tui.select.up')) {
-            selected = moveSelection(selected, -1, list.length);
+            browser.move(-1);
           } else if (keybindings.matches(data, 'tui.select.down')) {
-            selected = moveSelection(selected, 1, list.length);
+            browser.move(1);
           } else if (keybindings.matches(data, 'tui.select.confirm')) {
-            activeId = list[selected]?.id;
-            if (activeId) {
-              mode = 'transcript';
-              // Follow a live child; open a finished transcript at its first recorded line.
-              follow = list[selected]?.status === 'running';
-              scroll = 0;
-            }
+            browser.confirm();
           } else if (keybindings.matches(data, 'tui.select.cancel')) {
+            browser.close();
             done();
             return;
           } else return;
-        } else {
-          if (keybindings.matches(data, 'tui.select.cancel')) {
-            mode = 'list';
-            follow = true;
-          } else if (keybindings.matches(data, 'tui.select.up')) {
-            const next = scrollTranscript(follow ? lastMax : lastOffset, lastMax, -3);
-            scroll = next.offset;
-            follow = next.following;
-          } else if (keybindings.matches(data, 'tui.select.down')) {
-            const next = scrollTranscript(follow ? lastMax : lastOffset, lastMax, 3);
-            scroll = next.offset;
-            follow = next.following;
-          } else return;
-        }
+        } else if (keybindings.matches(data, 'tui.select.cancel')) {
+          browser.back();
+          view = undefined;
+        } else if (keybindings.matches(data, 'tui.select.up')) {
+          browser.move(-1);
+        } else if (keybindings.matches(data, 'tui.select.down')) {
+          browser.move(1);
+        } else if (view?.handleKey(data)) {
+          // The transcript view owns the tool expansion binding.
+        } else return;
         invalidate();
         try { tui.requestRender(); } catch { /* The run continues after the view closes. */ }
       },
+      handleMouse(event: any): { handled: boolean } | undefined {
+        const result = browser.mode === 'transcript' ? view?.handleMouse(event) : undefined;
+        if (result?.handled) {
+          invalidate();
+          try { tui.requestRender(); } catch { /* The run continues after the view closes. */ }
+        }
+        return result;
+      },
       invalidate,
       dispose() {
+        browser.close();
+        view = undefined;
         unsubscribe();
       },
     };
