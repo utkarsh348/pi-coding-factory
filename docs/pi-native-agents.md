@@ -15,7 +15,7 @@ Each attempt records its run ID, task ID, role, repair number, requested and obs
 
 - Keep interactive Sol planning and review in the current Pi conversation. Use child Pi sessions for batch planning and review, implementation, repairs, standalone tools, and service verification.
 - Launch each child with `pi --mode rpc` and a named session under the run directory. Check the resolved model before submitting the prompt. Require a successful settled turn. Validate plans and verdicts in the parent. Propagate cancellation and timeouts to the child.
-- Use Sol 6.2 for planning and review, and OpenCode Go DeepSeek V4.1 Flash 1214 for implementation. Block the run if allowance is unavailable or the alias resolves to a different version. Resolve Go authentication through Pi and retain the meter check. Record missing readings as unknown. Remove the Codex CLI, OpenCode CLI, and Console token subprocess paths.
+- Use the configured planner for planning and review, and the configured worker for implementation. Sol 6.2 and OpenCode Go DeepSeek Flash are the defaults. Block a Go worker when its allowance is unavailable. Resolve Go authentication through Pi and retain the meter check. Record missing readings as unknown. Remove the Codex CLI, OpenCode CLI, and Console token subprocess paths.
 - Give planners and reviewers read-only tools. Keep project extension discovery off in children. Give repairs the same worktree and their own transcript. For service verification, use the configured Pi MCP connection and require a successful observed read call to the requested service.
 
 ## 3. Make agents navigable
@@ -40,7 +40,7 @@ Each attempt records its run ID, task ID, role, repair number, requested and obs
 | Terminal navigation | In a real Pi terminal, enter a running child midway, watch new output arrive, switch between two children, return to the parent, and reopen a completed transcript. |
 | Repair and publication | Force a review finding. Observe repair and a second review, then publish the approved commit to a disposable local remote. Assert that out-of-scope edits block publication and a sixth repair never starts. |
 | Usage | Run three matched pairs each for a plan-and-review task and a task that needs a repair. Hold the model, thinking level, repo, request, and checks fixed. Compare matching historical baselines where available. Otherwise compare full versus scoped context using Pi in both runs. Report median and range for model requests, total and uncached input, cache reads and writes, output, and time. Record cache conditions. Claim a saving only where acceptance results match and the measured usage falls. Report native charges only where attributable, with no estimates. |
-| Compatibility | Run `npm test` and `git diff --check`. Verify live Sol and Go DeepSeek. Verify that unavailable or changed worker models block execution. Check existing slash commands and keyboard planning. Keep old reports readable and update the README with the navigation workflow. |
+| Compatibility | Run `npm test` and `git diff --check`. Verify live Sol and Go DeepSeek. Verify that unavailable or mismatched worker models block execution. Check existing slash commands and keyboard planning. Keep old reports readable and update the README with the navigation workflow. |
 
 The usage target is less uncached input per accepted task on both workloads. Subscription quota savings require separate provider evidence.
 
@@ -50,6 +50,6 @@ On December 20, 2026, Pi 1.7.0 completed a live run from a disposable repository
 
 During the run, the terminal opened the planner and the implementation transcript through `/factory agents`. New output arrived while the implementation transcript was open. The terminal returned to the parent, observed publication, and reopened a completed transcript.
 
-An earlier live attempt detected OpenCode Go changing its Flash alias from build 1017 to build 1214. The run stopped before the worker received an implementation prompt. The factory now verifies the resolved model before planning and at worker dispatch. Build 1214 is the current approved default.
+An earlier live attempt detected OpenCode Go changing its Flash alias from build 1017 to build 1214. The run stopped before the worker received an implementation prompt. The factory now verifies the resolved provider and model identifier before planning and at worker dispatch. OpenCode Go can update the model version behind its alias.
 
 To repeat the check, use a disposable Git repository with a local origin and a committed `.factory.json`. Run `/factory <request>` in Pi. Open live agents while work runs, return to the parent, and compare the published commit with the final report. Use the automated suite for quota failure, repair, cancellation, scope, partial publication, and Git race cases.

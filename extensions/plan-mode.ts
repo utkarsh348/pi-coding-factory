@@ -3,7 +3,8 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { Text } from '@earendil-works/pi-tui';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { execute, SOL } from './core.mjs';
+import { execute } from './core.mjs';
+import { loadModels, parseModel } from './model-config.mjs';
 import { attachAgentStatus } from './agent-monitor.ts';
 import { approvesPlan, PlanSession } from './interactive.mjs';
 
@@ -18,6 +19,7 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
   let previous: { provider?: string; model?: string; tools: string[] } | undefined;
   let background: Promise<void> | undefined;
   let changingMode = false;
+  let selectedPlanner = 'openai-codex/gpt-6.2-sol';
 
   function persist() {
     pi.appendEntry(stateEntry, {
@@ -32,7 +34,7 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
       ...(session.run?.phase === 'reviewing' ? [reviewTool] : []),
       ...(!session.active ? [planTool] : []),
     ].filter(name => names.includes(name)));
-    ctx.ui.setStatus('coding-factory', session.active ? `Factory · ${session.run.phase}` : 'Factory · Sol plan mode');
+    ctx.ui.setStatus('coding-factory', session.active ? `Factory · ${session.run.phase}` : 'Factory · planner mode');
   }
 
   function event(ctx: ExtensionContext, kind: string, message: string) {
@@ -49,13 +51,16 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
   function makeSession(ctx: ExtensionContext) {
     return new PlanSession({ cwd: ctx.cwd, monitor: runs,
       getGoAuth: getGoAuth ? () => getGoAuth(ctx) : undefined,
+      models: { ...sessionModels },
       emit: (kind, text) => event(ctx, kind, text) });
   }
 
-  const isSol = (model: ExtensionContext['model']) => model?.provider === 'openai-codex' && model.id === SOL;
+  let sessionModels = { planner: selectedPlanner, worker: 'opencode-go/deepseek-v4.1-flash' };
+  const isSol = (model: ExtensionContext['model']) => model?.provider + '/' + model?.id === selectedPlanner;
 
   async function setSol(ctx: ExtensionContext) {
-    const model = ctx.modelRegistry.find('openai-codex', SOL);
+    const { provider, id } = parseModel(selectedPlanner);
+    const model = ctx.modelRegistry.find(provider, id);
     return Boolean(model && await pi.setModel(model));
   }
 
@@ -65,7 +70,7 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
   });
 
   pi.registerShortcut('ctrl+alt+p', {
-    description: 'Toggle Sol plan mode',
+    description: 'Toggle planner mode',
     async handler(ctx) {
       if (!ctx.isIdle() || batchActive() || session?.active || changingMode) {
         ctx.ui.notify('Wait for the active turn or run to finish.', 'warning');
@@ -82,9 +87,11 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
           const model = restore.provider && restore.model && ctx.modelRegistry.find(restore.provider, restore.model);
           if (model && !await pi.setModel(model)) ctx.ui.notify('Could not restore the previous model.', 'warning');
         } else {
+          sessionModels = await loadModels();
+          selectedPlanner = sessionModels.planner;
           const snapshot = { provider: ctx.model?.provider, model: ctx.model?.id, tools: pi.getActiveTools() };
           if (!await setSol(ctx)) {
-            ctx.ui.notify('Sign in to OpenAI Codex in Pi with /login to use Sol plan mode.', 'error');
+            ctx.ui.notify('The configured planner is unavailable. Check /factory models and Pi credentials.', 'error');
             return;
           }
           previous = snapshot;
@@ -120,6 +127,8 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
         ctx.ui.notify(`Run evidence could not be read at ${runDir}.`, 'warning');
       }
     }
+    sessionModels = await loadModels();
+    selectedPlanner = sessionModels.planner;
     if (!await setSol(ctx)) return;
     previous = entry.data.previous;
     session = makeSession(ctx);
@@ -139,7 +148,7 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
 
   pi.on('model_select', async (event, ctx) => {
     if (session && !isSol(event.model) && !changingMode) {
-      if (!await setSol(ctx)) ctx.ui.notify('Could not restore the Sol model.', 'error');
+      if (!await setSol(ctx)) ctx.ui.notify('Could not restore the planner model.', 'error');
     }
   });
 
@@ -151,7 +160,7 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
     }
     if (input.source === 'interactive' && !input.images?.length && approvesPlan(input.text)) {
       if (!session.plan || !ctx.isIdle() || !isSol(ctx.model)) {
-        ctx.ui.notify('Wait for Sol to finish a complete plan before approving it.', 'warning');
+        ctx.ui.notify('Wait for the planner to finish a complete plan before approving it.', 'warning');
         return { action: 'handled' };
       }
       const approved = session;
@@ -190,15 +199,15 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
   pi.on('agent_settled', async event => {
     if (session?.run?.phase !== 'reviewing') return;
     if (event.aborted) await session.cancel();
-    else await session.fail(Error('Sol finished without an actionable review verdict.'));
+    else await session.fail(Error('The planner finished without an actionable review verdict.'));
   });
 
   pi.registerTool({
-    name: planTool, label: 'Record Sol plan',
-    description: 'Record the full plan presented to the user in Sol plan mode.',
+    name: planTool, label: 'Record planner plan',
+    description: 'Record the full plan presented to the user in planner mode.',
     parameters: Type.Object({ markdown: Type.String(), files: strings, acceptance: strings, checks: Type.Array(Type.Integer({ minimum: 0 })) }),
     async execute(_id, params, _signal, _update, ctx) {
-      if (!session || !isSol(ctx.model)) throw Error('Sol plan mode is required.');
+      if (!session || !isSol(ctx.model)) throw Error('Planner mode is required.');
       const plan = session.recordPlan(params);
       persist();
       return { content: [{ type: 'text', text: `Plan revision ${plan.revision} is ready for user approval.` }], details: plan };
@@ -207,12 +216,12 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive
 
   pi.registerTool({
     name: reviewTool, label: 'Review factory candidate',
-    description: 'Submit Sol review findings or approve the current verified candidate.',
+    description: 'Submit planner review findings or approve the current verified candidate.',
     parameters: Type.Object({
       tree: Type.String(), verdict: Type.Union([Type.Literal('approve'), Type.Literal('repair')]), findings: strings,
     }),
     async execute(_id, params, signal, _update, ctx) {
-      if (!session || !isSol(ctx.model)) throw Error('Only the parent Sol session can review a candidate.');
+      if (!session || !isSol(ctx.model)) throw Error('Only the parent planner session can review a candidate.');
       const current = session;
       const abort = () => { void current.cancel(); };
       signal?.addEventListener('abort', abort, { once: true });

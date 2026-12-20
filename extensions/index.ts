@@ -1,7 +1,8 @@
 import { Text } from '@earendil-works/pi-tui';
 import { Type } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { execute, runPiReadOnly, runWorker } from './core.mjs';
+import { execute, probePiModel, runPiReadOnly, runWorker } from './core.mjs';
+import { loadModels, parseModel, setModelConfig } from './model-config.mjs';
 import { AgentRuns } from './agent-runs.mjs';
 import { planSummary } from './agent-view.mjs';
 import { attachAgentStatus, showAgents } from './agent-monitor.ts';
@@ -14,6 +15,8 @@ const examples = [
   '/factory plan --plan docs/feature.md',
   '/factory run --prompt "Add a dry-run option and test its output."',
   '/factory agents — browse child transcripts',
+  '/factory models — show configured models',
+  '/factory models planner openai-codex/gpt-6.2-sol',
 ].join('\n');
 
 function serviceToolsFor(pi: ExtensionAPI, service?: string) {
@@ -82,6 +85,34 @@ export default function (pi: ExtensionAPI) {
         await showAgents(ctx, runs, pi.getAllTools());
         return;
       }
+      if (args.trim() === 'models' || args.trim().startsWith('models ')) {
+        if (active || planMode.active() || !ctx.isIdle()) {
+          ctx.ui.notify('Wait for the factory and plan mode to finish before changing models.', 'warning');
+          return;
+        }
+        try {
+          const parts = args.trim().split(/\s+/);
+          if (parts.length === 1) {
+            const models = await loadModels();
+            ctx.ui.notify(`Planner: ${models.planner}\nWorker: ${models.worker}\nSet with /factory models planner|worker provider/model`);
+            return;
+          }
+          if (parts.length !== 3) throw Error('Use /factory models planner|worker provider/model');
+          const configured = await setModelConfig({ role: parts[1], model: parts[2],
+            probe: async (model: string) => {
+              const { provider, id } = parseModel(model);
+              const registered = ctx.modelRegistry.find(provider, id);
+              if (!registered) return { ok: false, reason: 'Pi does not know this model.' };
+              if (!ctx.modelRegistry.hasConfiguredAuth(registered)) return { ok: false, reason: 'Pi has no configured credentials for this model.' };
+              return probePiModel(exec, { cwd: ctx.cwd, model });
+            },
+          });
+          ctx.ui.notify(`${parts[1]} set to ${parts[2]} (${configured.result.modelName ?? 'model selected'}). Pi model selection and configured credentials checked without an inference request.`);
+        } catch (error) {
+          ctx.ui.notify(error instanceof Error ? error.message : 'Model configuration failed.', 'error');
+        }
+        return;
+      }
       if (planMode.active()) {
         ctx.ui.notify('Exit plan mode before using the batch factory command.', 'warning');
         return;
@@ -100,14 +131,14 @@ export default function (pi: ExtensionAPI) {
         } else ctx.ui.notify(message);
       };
       reportProgress('Factory preparing · /factory agents to inspect');
-      background = factory(args, {
+      background = loadModels().then(models => factory(args, {
         cwd: ctx.cwd, signal: controller.signal,
         progress: reportProgress,
-        monitor: runs,
+        monitor: runs, models,
         getGoAuth: () => getGoAuth(ctx),
         serviceTools: service => serviceToolsFor(pi, service),
         renderPlan: ({ tasks, checks }) => planSummary(tasks, checks).join('\n'),
-      }).then(reportProgress).catch(error => {
+      })).then(reportProgress).catch(error => {
         reportProgress(error instanceof Error ? error.message : 'Factory failed.');
         ctx.ui.notify(error instanceof Error ? error.message : 'Factory failed.', 'error');
       }).finally(() => {
@@ -122,11 +153,11 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: 'coding_factory_readonly', label: 'Factory read-only agent',
-    description: 'Delegate planning and review to Sol or read-only account integration checks to Pi Luna. Do not pass secrets.',
+    description: 'Delegate planning and review to the configured planner or read-only account integration checks to Pi Luna. Do not pass secrets.',
     parameters: Type.Object({ task: Type.String({ minLength: 1, maxLength: 8000 }), role: Type.Union([Type.Literal('plan'), Type.Literal('review'), Type.Literal('integration')]), service: Type.Optional(Type.Union([Type.Literal('vercel'), Type.Literal('supabase')])) }),
     async execute(_id, params, signal, _update, ctx) {
       if (active || planMode.active()) throw Error('A factory run or plan mode is active.');
-      const result = await runPiReadOnly(exec, { ...params, cwd: ctx.cwd, signal, monitor: runs,
+      const result = await runPiReadOnly(exec, { ...params, cwd: ctx.cwd, signal, monitor: runs, models: await loadModels(),
         serviceTools: serviceToolsFor(pi, params.service) });
       return { content: [{ type: 'text', text: result.text }], details: result, isError: !result.ok };
     },
@@ -137,7 +168,7 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({ task: Type.String({ minLength: 1, maxLength: 8000 }) }),
     async execute(_id, params, signal, _update, ctx) {
       if (active || planMode.active()) throw Error('A factory run or plan mode is active.');
-      const result = await runWorker(exec, { task: params.task, cwd: ctx.cwd, signal, monitor: runs,
+      const result = await runWorker(exec, { task: params.task, cwd: ctx.cwd, signal, monitor: runs, models: await loadModels(),
         getGoAuth: () => getGoAuth(ctx) });
       return { content: [{ type: 'text', text: result.text }], details: result, isError: !result.ok };
     },

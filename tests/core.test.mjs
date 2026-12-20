@@ -254,22 +254,22 @@ test('the worker routes a Pi stdout stream through the real execute adapter', as
   assert.deepEqual(result.usage.records, [{ input: 12, output: 4 }]);
 });
 
-test('worker never prompts a fallback or an unexpected DeepSeek version', async () => {
+test('worker rejects unavailable routes and unexpected model identity', async () => {
   const exec = piExec();
   assert.equal((await runWorker(exec, {task: 'fix', cwd: '/repo'})).meterStatus, 'credentials-unavailable');
   assert.equal((await runPiWorker(exec, {route: {model: LUNA}, handoff: 'task', worktree: '/tmp'})).ok, false);
   assert.equal(exec.calls.length, 0);
   const wrong = piExec({
-    state: ({ provider, id, sessionFile }) => ({ model: { provider, id, name: 'DeepSeek V4.1 Flash' }, sessionFile, sessionId: 's' }),
+    state: ({ sessionFile }) => ({ model: { provider: 'other', id: 'wrong' }, sessionFile, sessionId: 's' }),
     prompt: () => assert.fail('Unexpected model must not receive a prompt'),
   });
   const result = await runPiWorker(wrong, {route: goRoute, handoff: 'task', worktree: '/tmp'});
   assert.equal(result.ok, false);
-  assert.match(result.text, /Expected DeepSeek V4.1 Flash/);
+  assert.match(result.text, /could not select/);
 });
 
-test('preflight detects a changed Go alias without sending a model prompt', async () => {
-  const fake = name => async (cmd, args, opts) => {
+test('preflight checks model identity without sending a model prompt', async () => {
+  const fake = (name, provider = 'opencode-go') => async (cmd, args, opts) => {
     assert.equal(cmd, 'pi');
     assert.ok(args.includes('--no-session'));
     let closed = false;
@@ -277,7 +277,7 @@ test('preflight detects a changed Go alias without sending a model prompt', asyn
       send(request) {
         assert.equal(request.type, 'get_state');
         opts.onLine(JSON.stringify({ type: 'response', id: request.id, success: true,
-          data: { model: { provider: 'opencode-go', id: 'deepseek-v4.1-flash', name } } }));
+          data: { model: { provider, id: 'deepseek-v4.1-flash', name } } }));
       },
       close() { closed = true; },
     });
@@ -285,7 +285,7 @@ test('preflight detects a changed Go alias without sending a model prompt', asyn
     return { code: 0 };
   };
   assert.equal((await probePiModel(fake(DEEPSEEK_NAME), { model: DEEPSEEK })).ok, true);
-  const wrong = await probePiModel(fake('Different DeepSeek build'), { model: DEEPSEEK });
+  const wrong = await probePiModel(fake('Different model', 'other'), { model: DEEPSEEK });
   assert.equal(wrong.ok, false);
-  assert.match(wrong.reason, /Different DeepSeek build/);
+  assert.match(wrong.reason, /could not select/);
 });

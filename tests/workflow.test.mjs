@@ -211,7 +211,7 @@ for (const mode of ['success', 'out-of-scope', 'checks fail', 'branch moves',
         if (['destination moves', 'multiple push URLs'].includes(mode)) {
           assert.equal(await git(otherRemote, 'rev-parse', 'feature'), base);
         }
-        if (mode === 'invalid verdict') assert.match(report, /Invalid Sol review verdict/);
+        if (mode === 'invalid verdict') assert.match(report, /Invalid planner review verdict/);
         if (mode === 'metered worker failure') {
           const summary = JSON.parse(await readFile(join(runsRoot, (await readdir(runsRoot))[0], 'summary.json'), 'utf8'));
           assert.equal(summary.attempts.length, 2);

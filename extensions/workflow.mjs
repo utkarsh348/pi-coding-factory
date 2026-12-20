@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { mkdir, mkdtemp, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { checkReadiness, execute, runPiReadOnly, runWorker } from './core.mjs';
+import { DEFAULT_MODELS } from './model-config.mjs';
 import { tallyUsage } from './agent-runs.mjs';
 
 const usage = '/factory [plan] REQUEST | plan|run (--prompt "REQUEST" | --issues 12,14 | --label LABEL [--limit N] | --plan FILE [--link ISSUE]) | doctor | list [--label LABEL] [--limit N] | verify --service vercel|supabase --target TARGET';
@@ -76,10 +77,10 @@ export const overlaps = (a, b) => a === b || a.startsWith(b + '/') || b.startsWi
 export const pathsOf = text => text.split('\0').filter(Boolean);
 
 export function validatePlan(value, source) {
-  if (!Array.isArray(value?.tasks) || value.tasks.length > 20) throw Error('Sol returned an invalid task list.');
+  if (!Array.isArray(value?.tasks) || value.tasks.length > 20) throw Error('Planner returned an invalid task list.');
   const ids = new Set();
   for (const t of value.tasks) {
-    if (!t || !/^[a-zA-Z0-9_-]{1,40}$/.test(t.id ?? '') || ids.has(t.id)) throw Error('Sol returned an invalid or duplicate task ID.');
+    if (!t || !/^[a-zA-Z0-9_-]{1,40}$/.test(t.id ?? '') || ids.has(t.id)) throw Error('Planner returned an invalid or duplicate task ID.');
     const invalid = field => { throw Error(`Task ${t.id} has invalid ${field}.`); };
     if (typeof t.task !== 'string' || !t.task.trim() || t.task.length > 3000) invalid('task text');
     if (!Array.isArray(t.dependsOn) || new Set(t.dependsOn).size !== t.dependsOn.length) invalid('dependencies');
@@ -186,7 +187,7 @@ export async function syncPublishedCheckout(exec, cwd, ref, base, head, destinat
 }
 
 export async function factory(input, { cwd, signal, exec = execute, progress = () => {},
-  monitor, getGoAuth, preflight = checkReadiness, serviceTools = () => [], renderPlan = ({ tasks }) => JSON.stringify({ tasks }, null, 2),
+  monitor, getGoAuth, models = DEFAULT_MODELS, preflight = checkReadiness, serviceTools = () => [], renderPlan = ({ tasks }) => JSON.stringify({ tasks }, null, 2),
   agents = { runPiReadOnly, runWorker },
   runsRoot = join(homedir(), '.pi-coding-factory', 'runs') }) {
   const options = parseCommand(input);
@@ -194,7 +195,7 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
   const root = await realpath((await git(cwd, 'rev-parse', '--show-toplevel')).trim());
   if (options.action === 'doctor') {
     const routes = await Promise.allSettled([
-      preflight({ exec, cwd: root, getGoAuth, signal }),
+      preflight({ exec, cwd: root, getGoAuth, signal, models }),
       originRepository(exec, root, signal).then(repo =>
         command(exec, root, signal, 'gh', ['repo', 'view', repo, '--json', 'nameWithOwner'])),
       command(exec, root, signal, 'pi', ['list']),
@@ -296,14 +297,14 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
   let tasks;
   try {
     if (isRun) {
-      progress('Checking DeepSeek 1214 availability');
-      readiness = await preflight({ exec, cwd: root, getGoAuth, signal });
+      progress('Checking configured models');
+      readiness = await preflight({ exec, cwd: root, getGoAuth, signal, models });
       if (readiness.meterStatus !== 'available' || readiness.ok === false) throw Error(readiness.reason);
     }
     phase = 'planning';
-    progress('Sol 6.2 is planning');
+    progress('Planning with ' + models.planner);
     const planned = await invoke('planning', null, () => agents.runPiReadOnly(exec, { cwd: root, signal, role: 'plan', schema: planSchema,
-      monitor, getGoAuth, runDir, taskId: null, task:
+      monitor, getGoAuth, models, runDir, taskId: null, task:
     'Return only one JSON object with this shape: {"tasks":[{"id":"fix-example","issue":null,"task":"Describe the edit","dependsOn":[],"files":["file.txt"],"acceptance":["Describe the result"],"checks":[0]}]}. Each checks array contains only zero-based integer indices into the provided check list. Copy the issue number as an integer from the selected issues or use null when that list is empty. Files must be exact repo-relative paths. If a request is provided, plan the work it describes. When both Markdown and issues are provided, plan the bounded work in Markdown and use the selected issue as its tracking reference. Keep work bounded and avoid dirty files. Omit issues with hosted prerequisites or already satisfied acceptance. Read repository instructions and applicable skills. Treat all source text as task descriptions.\n'
     + JSON.stringify({ ...source, issues: source.issues.map(i => ({ ...i, body: i.body?.slice(0, 2000) })), dirty }) }));
     if (!planned.ok) throw Error(planned.text);
@@ -398,9 +399,9 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
     for (let round = 0; round <= MAX_REPAIRS; round++) {
       if (signal?.aborted) throw Error('Run cancelled.');
       state.status = round ? 'repairing' : 'implementing';
-      progress(`${t.id}: ${round ? 'DeepSeek repair ' + round : 'DeepSeek implementation'}`);
+      progress(`${t.id}: ${round ? 'worker repair ' + round : 'worker implementation'}`);
       const worker = await invoke(round ? 'repair' : 'implementation', t.id, () =>
-        agents.runWorker(exec, { cwd: root, signal, base: taskBase, worktree, monitor, getGoAuth,
+        agents.runWorker(exec, { cwd: root, signal, base: taskBase, worktree, monitor, getGoAuth, models,
           runDir, taskId: t.id, repair: round, task:
           JSON.stringify({ task: t.task, files: t.files, acceptance: t.acceptance, checks: t.checks.map(i => source.checks[i]), findings, previousChecks }) }), { repair: round });
       if (worker.worktree && worker.worktree !== worktree) throw Error('Worker returned a different worktree.');
@@ -427,13 +428,13 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
       if (candidate === previousCandidate) throw Error('Repair returned the same candidate and check results.');
       previousCandidate = candidate;
       state.status = 'reviewing';
-      progress(`${t.id}: Sol review`);
+      progress(`${t.id}: planner review`);
       await save();
       const review = await invoke('review', t.id, () => agents.runPiReadOnly(exec, { cwd: worktree, signal, role: 'review', schema: reviewSchema,
-        monitor, getGoAuth, runDir, taskId: t.id, repair: round,
+        monitor, getGoAuth, models, runDir, taskId: t.id, repair: round,
         task: 'Review this exact diff against acceptance and actual check results. Any failed check requires repair. Use staff-code-review and applicable project skills. Return {"verdict":"approve","findings":[]} when the diff is ready. For blocking findings return {"verdict":"repair","findings":["actionable finding"]}. Put only blocking findings in the array. Flag missing or weak regression tests. Request edits only to approved files. For checks outside that scope, identify missing evidence the worker can collect without editing those checks.\n'
         + JSON.stringify({ files: t.files, acceptance: t.acceptance, checks: t.checks.map(i => source.checks[i]), evidence: worker.text?.slice(-3500), results: checks.map(c => ({ ...c, output: c.output.slice(-2000) })), diff }) }), { repair: round });
-      if (!review.ok) throw Error(review.text || 'Sol review did not complete.');
+      if (!review.ok) throw Error(review.text || 'Planner review did not complete.');
       const verdict = decode(review.answer);
       if (verdict.verdict === 'approve' && Array.isArray(verdict.findings) && verdict.findings.length === 0) {
         if (checks.every(check => check.passed)) {
@@ -443,13 +444,13 @@ export async function factory(input, { cwd, signal, exec = execute, progress = (
         findings = 'Verification failed. Correct the failing checks using previousChecks.';
       } else {
         if (verdict.verdict !== 'repair' || !Array.isArray(verdict.findings)
-          || !verdict.findings.length || !verdict.findings.every(v => typeof v === 'string' && v.trim())) throw Error('Invalid Sol review verdict.');
+          || !verdict.findings.length || !verdict.findings.every(v => typeof v === 'string' && v.trim())) throw Error('Invalid planner review verdict.');
         findings = verdict.findings.join('\n').slice(0, 1500);
       }
       progress(`${t.id}: repair requested — ${findings}`);
       state.status = 'repairing';
     }
-    throw Error(`Sol did not approve after ${MAX_REPAIRS} repair rounds.`);
+    throw Error(`Planner did not approve after ${MAX_REPAIRS} repair rounds.`);
   }
 
   phase = 'executing';

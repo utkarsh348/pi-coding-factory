@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rename, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { DEFAULT_MODELS } from './model-config.mjs';
 import { execute, runPiWorker, selectWorker } from './core.mjs';
 import { candidateCheck, command, loadChecks, MAX_REPAIRS, overlaps, pathsOf, publicationDestination, safePath, syncPublishedCheckout } from './workflow.mjs';
 
@@ -12,9 +13,9 @@ export function approvesPlan(text) {
 const fingerprint = value => createHash('sha256').update(value).digest('hex');
 
 export class PlanSession {
-  constructor({ cwd, exec = execute, worker = runPiWorker, route = selectWorker, getGoAuth, monitor,
+  constructor({ cwd, exec = execute, worker = runPiWorker, route = selectWorker, getGoAuth, monitor, models = DEFAULT_MODELS,
     runsRoot = join(homedir(), '.pi-coding-factory', 'runs'), emit = () => {} }) {
-    Object.assign(this, { cwd, exec, worker, route, getGoAuth, monitor, runsRoot, emit });
+    Object.assign(this, { cwd, exec, worker, route, getGoAuth, monitor, models, runsRoot, emit });
     this.revision = 0;
   }
 
@@ -115,7 +116,7 @@ export class PlanSession {
     const signal = this.abort.signal;
     const handoff = JSON.stringify({ ...plan, checks, findings, previousChecks: this.run.candidate?.checks }, null, 2);
     await writeFile(join(dir, `handoff-${this.run.repairs}.json`), handoff, { mode: 0o600 });
-    const route = await this.route({ signal, getGoAuth: this.getGoAuth });
+    const route = await this.route({ signal, getGoAuth: this.getGoAuth, model: this.models.worker });
     signal.throwIfAborted();
     await this.save('implementing', { route });
     if (route.meterStatus !== 'available') throw Error(route.reason);
@@ -127,7 +128,7 @@ export class PlanSession {
       observedModel: result.observedModel });
     this.emit('worker result', `${result.observedModel ?? 'No model event received'}\n${result.text ?? 'Worker stopped before completing.'}`);
     signal.throwIfAborted();
-    if (!result.ok) throw Error(result.text || 'DeepSeek implementation did not complete.');
+    if (!result.ok) throw Error(result.text || 'Implementation worker did not complete.');
     if ((await this.git(worktree, 'rev-parse', 'HEAD')).trim() !== base) throw Error('Worker changed the base commit.');
     const changed = [...new Set(await this.dirty(worktree, base))];
     if (!changed.length || changed.some(path => !plan.files.includes(path))) {
@@ -162,7 +163,7 @@ export class PlanSession {
       throw Error('The worker returned the same candidate and check results after repair.');
     }
     await this.save('reviewing', { candidate });
-    this.emit('reviewing', `Sol is reviewing ${tree}.`);
+    this.emit('reviewing', `Planner is reviewing ${tree}.`);
     return candidate;
   }
 
@@ -183,7 +184,7 @@ export class PlanSession {
       && !(verdict === 'approve' && !findings?.length && run.candidate.checks.every(check => check.passed))) {
       throw Error('Submit concrete repair findings, or approve a candidate with passing checks.');
     }
-    this.emit('review', verdict === 'repair' ? findings.join('\n') : `Sol approved ${tree}.`);
+    this.emit('review', verdict === 'repair' ? findings.join('\n') : `Planner approved ${tree}.`);
     try {
       if (verdict === 'repair') {
         if (run.repairs >= MAX_REPAIRS) throw Error(`The candidate still needs repair after ${MAX_REPAIRS} rounds.`);
