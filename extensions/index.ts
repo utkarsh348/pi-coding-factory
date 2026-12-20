@@ -1,3 +1,4 @@
+import { Text } from '@earendil-works/pi-tui';
 import { Type } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { execute, runPiReadOnly, runWorker } from './core.mjs';
@@ -33,10 +34,22 @@ async function getGoAuth(ctx: ExtensionContext) {
 
 export default function (pi: ExtensionAPI) {
   const runs = new AgentRuns();
-  const planMode = installPlanMode(pi, { runs, getGoAuth });
-  const exec = execute;
   let active: AbortController | undefined;
+  const planMode = installPlanMode(pi, { runs, getGoAuth, batchActive: () => Boolean(active) });
+  const exec = execute;
   let background: Promise<void> | undefined;
+
+  const progressEntry = 'coding-factory-batch-progress';
+  pi.registerEntryRenderer(progressEntry, entry => new Text(String(entry.data?.message ?? ''), 1, 1));
+  const preventNavigation = () => active ? { cancel: true } : undefined;
+  pi.on('session_before_switch', preventNavigation);
+  pi.on('session_before_fork', preventNavigation);
+  pi.on('session_before_tree', preventNavigation);
+  pi.on('input', (_input, ctx) => {
+    if (!active) return;
+    ctx.ui.notify('Factory is running. Use /factory agents or /factory-cancel.', 'warning');
+    return { action: 'handled' };
+  });
 
   pi.on('session_start', async (_event, ctx) => {
     if (ctx.hasUI) await runs.restore();
@@ -59,7 +72,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
   pi.registerCommand('factory', {
-    description: 'Plan a plain-language request, run a batch, browse agents, or inspect factory status',
+    description: 'Build from a plain-language request, preview a plan, or inspect agents',
     async handler(args, ctx) {
       if (!args.trim()) {
         ctx.ui.notify(examples, 'info');
@@ -80,17 +93,26 @@ export default function (pi: ExtensionAPI) {
       const controller = new AbortController();
       active = controller;
       const detach = attachAgentStatus(ctx, runs);
+      const reportProgress = (message: string) => {
+        if (ctx.mode === 'tui') {
+          ctx.ui.setStatus('factory-workflow', message.split('\n')[0]);
+          pi.appendEntry(progressEntry, { message });
+        } else ctx.ui.notify(message);
+      };
+      reportProgress('Factory preparing · /factory agents to inspect');
       background = factory(args, {
         cwd: ctx.cwd, signal: controller.signal,
-        progress: message => ctx.ui.notify(message),
+        progress: reportProgress,
         monitor: runs,
         getGoAuth: () => getGoAuth(ctx),
         serviceTools: service => serviceToolsFor(pi, service),
         renderPlan: ({ tasks, checks }) => planSummary(tasks, checks).join('\n'),
-      }).then(report => ctx.ui.notify(report)).catch(error => {
+      }).then(reportProgress).catch(error => {
+        reportProgress(error instanceof Error ? error.message : 'Factory failed.');
         ctx.ui.notify(error instanceof Error ? error.message : 'Factory failed.', 'error');
       }).finally(() => {
         detach();
+        ctx.ui.setStatus('factory-workflow', undefined);
         active = undefined;
         background = undefined;
       });
@@ -100,9 +122,10 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: 'coding_factory_readonly', label: 'Factory read-only agent',
-    description: 'Delegate planning and review to Terra or read-only account integration checks to Pi Luna. Do not pass secrets.',
+    description: 'Delegate planning and review to Sol or read-only account integration checks to Pi Luna. Do not pass secrets.',
     parameters: Type.Object({ task: Type.String({ minLength: 1, maxLength: 8000 }), role: Type.Union([Type.Literal('plan'), Type.Literal('review'), Type.Literal('integration')]), service: Type.Optional(Type.Union([Type.Literal('vercel'), Type.Literal('supabase')])) }),
     async execute(_id, params, signal, _update, ctx) {
+      if (active || planMode.active()) throw Error('A factory run or plan mode is active.');
       const result = await runPiReadOnly(exec, { ...params, cwd: ctx.cwd, signal, monitor: runs,
         serviceTools: serviceToolsFor(pi, params.service) });
       return { content: [{ type: 'text', text: result.text }], details: result, isError: !result.ok };
@@ -113,6 +136,7 @@ export default function (pi: ExtensionAPI) {
     description: 'Run one implementation task in a detached Git worktree. Review its retained diff before integration.',
     parameters: Type.Object({ task: Type.String({ minLength: 1, maxLength: 8000 }) }),
     async execute(_id, params, signal, _update, ctx) {
+      if (active || planMode.active()) throw Error('A factory run or plan mode is active.');
       const result = await runWorker(exec, { task: params.task, cwd: ctx.cwd, signal, monitor: runs,
         getGoAuth: () => getGoAuth(ctx) });
       return { content: [{ type: 'text', text: result.text }], details: result, isError: !result.ok };

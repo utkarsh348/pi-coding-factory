@@ -2,8 +2,8 @@ import { mkdir, mkdtemp, rename, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { execute, LUNA, runPiWorker, selectWorker } from './core.mjs';
-import { command, loadChecks, MAX_REPAIRS, overlaps, pathsOf, publicationDestination, safePath } from './workflow.mjs';
+import { execute, runPiWorker, selectWorker } from './core.mjs';
+import { candidateCheck, command, loadChecks, MAX_REPAIRS, overlaps, pathsOf, publicationDestination, safePath, syncPublishedCheckout } from './workflow.mjs';
 
 export function approvesPlan(text) {
   return /^(?:(?:please|go ahead and) )?(?:execute|implement) (?:the|this) plan[.!]?$/i.test(text.trim());
@@ -71,8 +71,8 @@ export class PlanSession {
     try {
       const root = (await this.git(this.cwd, 'rev-parse', '--show-toplevel')).trim();
       const branch = (await this.git(root, 'branch', '--show-current')).trim();
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(branch) || ['main', 'master'].includes(branch)) {
-        throw Error('Run from a named feature branch.');
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(branch) || branch === 'master') {
+        throw Error('Run from a named branch other than master.');
       }
       const base = (await this.git(root, 'rev-parse', 'HEAD')).trim();
       const ref = 'refs/heads/' + branch;
@@ -90,8 +90,8 @@ export class PlanSession {
       this.emit('evidence', dir);
       await this.git(root, 'worktree', 'add', '--detach', worktree, base);
       const config = await loadChecks(this.git.bind(this), worktree, base);
-      const checks = this.run.plan.checks.map(index => config.checks[index]);
-      if (checks.some(check => !check)) throw Error('Plan references a check missing from the committed .factory.json.');
+      const checks = config.checks;
+      if (!checks.length || this.run.plan.checks.some(index => !checks[index])) throw Error('Plan references a check missing from the committed .factory.json.');
       await this.save('preparing', { checks });
       this.emit('approved', `Destination origin/${branch}\nWorktree ${worktree}\n\n${this.run.plan.markdown}`);
       for (const [name, ...args] of config.setup) {
@@ -115,29 +115,19 @@ export class PlanSession {
     const signal = this.abort.signal;
     const handoff = JSON.stringify({ ...plan, checks, findings, previousChecks: this.run.candidate?.checks }, null, 2);
     await writeFile(join(dir, `handoff-${this.run.repairs}.json`), handoff, { mode: 0o600 });
-    const luna = { provider: 'openai-codex', model: LUNA, reason: 'Go allowance was exhausted during this run.' };
-    let route = this.run.goExhausted ? luna : await this.route({ signal, getGoAuth: this.getGoAuth });
-    if (route.provider === 'codex') route = { ...route, provider: 'openai-codex', model: LUNA };
-    const launch = async route => {
-      signal.throwIfAborted();
-      await this.save('implementing', { route });
-      this.emit('worker', `${route.model}\n${route.reason}\n\n${handoff}`);
-      const result = await this.worker(this.exec, { route, handoff, worktree, runDir: dir, signal,
-        monitor: this.monitor, taskId: 'plan-' + (this.run.plan.revision ?? 0),
-        repair: this.run.repairs, activity: message => this.emit('activity', message) });
-      const observedModel = result.observedModel ?? 'No model event received';
-      await this.save('implementing', { sessionId: result.sessionId, sessionFile: result.sessionFile,
-        observedModel: result.observedModel });
-      this.emit('worker result', `${observedModel}\n${result.text ?? 'Worker stopped before completing.'}`);
-      return result;
-    };
-    let result = await launch(route);
-    if (!result.ok && result.quota && result.observedModel === route.model && route.provider === 'opencode-go') {
-      await this.save('implementing', { goExhausted: true });
-      result = await launch(luna);
-    }
+    const route = await this.route({ signal, getGoAuth: this.getGoAuth });
     signal.throwIfAborted();
-    if (!result.ok) throw Error(result.text);
+    await this.save('implementing', { route });
+    if (route.meterStatus !== 'available') throw Error(route.reason);
+    this.emit('worker', `${route.model}\n${route.reason}\n\n${handoff}`);
+    const result = await this.worker(this.exec, { route, handoff, worktree, runDir: dir, signal,
+      monitor: this.monitor, taskId: 'plan-' + (plan.revision ?? 0),
+      repair: this.run.repairs, activity: message => this.emit('activity', message) });
+    await this.save('implementing', { sessionId: result.sessionId, sessionFile: result.sessionFile,
+      observedModel: result.observedModel });
+    this.emit('worker result', `${result.observedModel ?? 'No model event received'}\n${result.text ?? 'Worker stopped before completing.'}`);
+    signal.throwIfAborted();
+    if (!result.ok) throw Error(result.text || 'DeepSeek implementation did not complete.');
     if ((await this.git(worktree, 'rev-parse', 'HEAD')).trim() !== base) throw Error('Worker changed the base commit.');
     const changed = [...new Set(await this.dirty(worktree, base))];
     if (!changed.length || changed.some(path => !plan.files.includes(path))) {
@@ -153,7 +143,8 @@ export class PlanSession {
     }
     await this.save('verifying', { tree });
     const outcomes = [];
-    for (const [name, ...args] of checks) {
+    for (const checkCommand of checks) {
+      const [name, ...args] = candidateCheck(checkCommand, base, tree);
       signal.throwIfAborted();
       this.emit('checking', [name, ...args].join(' '));
       const check = await this.exec(name, args, { cwd: worktree, signal, timeout: 600000 });
@@ -171,7 +162,7 @@ export class PlanSession {
       throw Error('The worker returned the same candidate and check results after repair.');
     }
     await this.save('reviewing', { candidate });
-    this.emit('reviewing', `Terra is reviewing ${tree}.`);
+    this.emit('reviewing', `Sol is reviewing ${tree}.`);
     return candidate;
   }
 
@@ -192,7 +183,7 @@ export class PlanSession {
       && !(verdict === 'approve' && !findings?.length && run.candidate.checks.every(check => check.passed))) {
       throw Error('Submit concrete repair findings, or approve a candidate with passing checks.');
     }
-    this.emit('review', verdict === 'repair' ? findings.join('\n') : `Terra approved ${tree}.`);
+    this.emit('review', verdict === 'repair' ? findings.join('\n') : `Sol approved ${tree}.`);
     try {
       if (verdict === 'repair') {
         if (run.repairs >= MAX_REPAIRS) throw Error(`The candidate still needs repair after ${MAX_REPAIRS} rounds.`);
@@ -215,8 +206,9 @@ export class PlanSession {
       }
       await this.assertLocalScope(run.root, run.base);
       await this.git(run.root, 'push', `--force-with-lease=${run.ref}:${run.remoteBase}`, '--', destination, `${sha}:${run.ref}`);
-      await this.save('complete');
-      this.emit('complete', `Published ${sha} to origin/${run.branch}\n${run.dir}`);
+      const checkout = await syncPublishedCheckout(this.exec, run.root, run.ref, run.base, sha, destination);
+      await this.save('complete', { checkout });
+      this.emit('complete', `Published ${sha} to origin/${run.branch}\n${checkout}\n${run.dir}`);
     } catch (error) {
       await this.fail(error);
     }

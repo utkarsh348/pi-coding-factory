@@ -28,7 +28,7 @@ export function attachAgentStatus(ctx: ExtensionContext, runs: Runs) {
     if (!open) return;
     try {
       const attempts = runs.snapshot();
-      ctx.ui.setStatus('factory-agents', statusLine(attempts));
+      ctx.ui.setStatus('factory-agents', attempts.some(a => a.status === 'running') ? statusLine(attempts) : undefined);
       ctx.ui.setWidget('factory-agents', widgetLines(attempts));
     } catch { /* The view may close while an attempt is finishing. */ }
   };

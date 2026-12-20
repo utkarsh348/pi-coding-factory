@@ -3,11 +3,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { execute, LUNA, runPiWorker } from '../extensions/core.mjs';
+import { execute, runPiWorker } from '../extensions/core.mjs';
 import { approvesPlan, PlanSession } from '../extensions/interactive.mjs';
-import { piExec } from './pi-fixture.mjs';
+import { piExec, goRoute } from './pi-fixture.mjs';
 
-const go = { provider: 'opencode-go', model: 'opencode-go/deepseek-v4.1-flash', reason: 'Available' };
+const go = goRoute;
 const plan = {
   markdown: 'Count lines that contain non-whitespace characters.\n' + 'Keep the approved scope.\n'.repeat(400),
   files: ['count.mjs'], acceptance: ['Whitespace-only lines do not count.'], checks: [0],
@@ -36,7 +36,7 @@ test('a Pi worker sends the bounded handoff through RPC and streams activity', a
       } });
       emit({ type: 'agent_settled', aborted: false });
     },
-  }), { route: { model: LUNA }, runDir, worktree: runDir, handoff: plan.markdown, activity: x => events.push(x) });
+  }), { route: go, runDir, worktree: runDir, handoff: plan.markdown, activity: x => events.push(x) });
   assert.equal(result.ok, true);
   assert.match(prompts[0], /Count lines that contain non-whitespace characters/);
 });
@@ -74,7 +74,7 @@ test('malformed Pi content fails closed and retained usage keeps final token cou
       } });
       emit({ type: 'agent_settled', aborted: false });
     },
-  }), { route: { model: LUNA }, runDir, worktree: runDir, handoff: 'Sample' });
+  }), { route: go, runDir, worktree: runDir, handoff: 'Sample' });
   assert.equal((await run({})).ok, false);
   const result = await run([null, { type: 'text', text: 'Done' }]);
   assert.equal(result.ok, true);
@@ -150,10 +150,7 @@ for (const scenario of ['publish', 'remote moved', 'quota after partial edit', '
           await writeFile(file, '// Partial edit\n');
           return { ok: false, quota: true, observedModel: go.model };
         }
-        if (scenario === 'quota after partial edit') {
-          assert.equal(options.route.model, LUNA);
-          assert.equal(await readFile(file, 'utf8'), '// Partial edit\n');
-        }
+        if (scenario === 'quota after partial edit') assert.fail('No fallback is permitted');
         if (scenario === 'publish' && !handoff.findings.length) {
           await writeFile(file, "export const count = s => s.split('\\n').filter(Boolean).length;\n");
         } else {
@@ -169,6 +166,13 @@ for (const scenario of ['publish', 'remote moved', 'quota after partial edit', '
     let candidate = await running;
     if (scenario === 'cancel') {
       assert.equal(session.run.phase, 'cancelled');
+      assert.equal(await git(remote, 'rev-parse', 'refs/heads/feature/sample'), base);
+      return;
+    }
+    if (scenario === 'quota after partial edit') {
+      assert.equal(calls.length, 1);
+      assert.equal(session.run.phase, 'blocked');
+      assert.equal(await readFile(join(session.run.worktree, 'count.mjs'), 'utf8'), '// Partial edit\n');
       assert.equal(await git(remote, 'rev-parse', 'refs/heads/feature/sample'), base);
       return;
     }

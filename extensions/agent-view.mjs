@@ -21,7 +21,9 @@ const statusText = status => status === 'running' ? 'running'
   : status === 'failed' ? 'failed' : status ?? 'unknown';
 
 export function modelOf(attempt) {
-  return attempt.observedModel ?? attempt.requestedModel ?? 'model unknown';
+  const id = attempt.observedModel ?? attempt.requestedModel ?? 'model unknown';
+  return attempt.modelName && (!attempt.observedModel || attempt.observedModel === attempt.requestedModel)
+    ? `${attempt.modelName} (${id})` : id;
 }
 
 export function attemptLabel(attempt) {
@@ -52,7 +54,9 @@ export function statusLine(attempts, now = Date.now()) {
 }
 
 export function widgetLines(attempts, now = Date.now()) {
-  const shown = attempts.slice(-4);
+  const running = activeAttempts(attempts);
+  const recent = attempts.filter(a => a.status !== 'running').slice(-Math.max(0, 4 - running.length));
+  const shown = [...running, ...(running.length < 4 ? recent : [])];
   if (!shown.length) return undefined;
   return shown.flatMap(attempt => {
     const repair = attempt.repair ? ' · repair ' + attempt.repair : '';

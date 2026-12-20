@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { Text } from '@earendil-works/pi-tui';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { execute, TERRA } from './core.mjs';
+import { execute, SOL } from './core.mjs';
 import { attachAgentStatus } from './agent-monitor.ts';
 import { approvesPlan, PlanSession } from './interactive.mjs';
 
@@ -13,7 +13,7 @@ const planTool = 'factory_record_plan';
 const reviewTool = 'factory_review_candidate';
 const strings = Type.Array(Type.String({ minLength: 1 }));
 
-export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: any; getGoAuth?: (ctx: ExtensionContext) => Promise<string | undefined> } = {}) {
+export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth, batchActive = () => false }: { runs?: any; getGoAuth?: (ctx: ExtensionContext) => Promise<unknown>; batchActive?: () => boolean } = {}) {
   let session: PlanSession | undefined;
   let previous: { provider?: string; model?: string; tools: string[] } | undefined;
   let background: Promise<void> | undefined;
@@ -32,7 +32,7 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: 
       ...(session.run?.phase === 'reviewing' ? [reviewTool] : []),
       ...(!session.active ? [planTool] : []),
     ].filter(name => names.includes(name)));
-    ctx.ui.setStatus('coding-factory', session.active ? `Factory · ${session.run.phase}` : 'Factory · Terra plan mode');
+    ctx.ui.setStatus('coding-factory', session.active ? `Factory · ${session.run.phase}` : 'Factory · Sol plan mode');
   }
 
   function event(ctx: ExtensionContext, kind: string, message: string) {
@@ -52,10 +52,10 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: 
       emit: (kind, text) => event(ctx, kind, text) });
   }
 
-  const isTerra = (model: ExtensionContext['model']) => model?.provider === 'openai-codex' && model.id === TERRA;
+  const isSol = (model: ExtensionContext['model']) => model?.provider === 'openai-codex' && model.id === SOL;
 
-  async function setTerra(ctx: ExtensionContext) {
-    const model = ctx.modelRegistry.find('openai-codex', TERRA);
+  async function setSol(ctx: ExtensionContext) {
+    const model = ctx.modelRegistry.find('openai-codex', SOL);
     return Boolean(model && await pi.setModel(model));
   }
 
@@ -65,9 +65,9 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: 
   });
 
   pi.registerShortcut('ctrl+alt+p', {
-    description: 'Toggle Terra plan mode',
+    description: 'Toggle Sol plan mode',
     async handler(ctx) {
-      if (!ctx.isIdle() || session?.active || changingMode) {
+      if (!ctx.isIdle() || batchActive() || session?.active || changingMode) {
         ctx.ui.notify('Wait for the active turn or run to finish.', 'warning');
         return;
       }
@@ -83,8 +83,8 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: 
           if (model && !await pi.setModel(model)) ctx.ui.notify('Could not restore the previous model.', 'warning');
         } else {
           const snapshot = { provider: ctx.model?.provider, model: ctx.model?.id, tools: pi.getActiveTools() };
-          if (!await setTerra(ctx)) {
-            ctx.ui.notify('Sign in to OpenAI Codex in Pi with /login to use Terra plan mode.', 'error');
+          if (!await setSol(ctx)) {
+            ctx.ui.notify('Sign in to OpenAI Codex in Pi with /login to use Sol plan mode.', 'error');
             return;
           }
           previous = snapshot;
@@ -120,7 +120,7 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: 
         ctx.ui.notify(`Run evidence could not be read at ${runDir}.`, 'warning');
       }
     }
-    if (!await setTerra(ctx)) return;
+    if (!await setSol(ctx)) return;
     previous = entry.data.previous;
     session = makeSession(ctx);
     session.plan = plan;
@@ -138,8 +138,8 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: 
   });
 
   pi.on('model_select', async (event, ctx) => {
-    if (session && !isTerra(event.model) && !changingMode) {
-      if (!await setTerra(ctx)) ctx.ui.notify('Could not restore the Terra model.', 'error');
+    if (session && !isSol(event.model) && !changingMode) {
+      if (!await setSol(ctx)) ctx.ui.notify('Could not restore the Sol model.', 'error');
     }
   });
 
@@ -150,8 +150,8 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: 
       return { action: 'handled' };
     }
     if (input.source === 'interactive' && !input.images?.length && approvesPlan(input.text)) {
-      if (!session.plan || !ctx.isIdle() || !isTerra(ctx.model)) {
-        ctx.ui.notify('Wait for Terra to finish a complete plan before approving it.', 'warning');
+      if (!session.plan || !ctx.isIdle() || !isSol(ctx.model)) {
+        ctx.ui.notify('Wait for Sol to finish a complete plan before approving it.', 'warning');
         return { action: 'handled' };
       }
       const approved = session;
@@ -190,15 +190,15 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: 
   pi.on('agent_settled', async event => {
     if (session?.run?.phase !== 'reviewing') return;
     if (event.aborted) await session.cancel();
-    else await session.fail(Error('Terra finished without an actionable review verdict.'));
+    else await session.fail(Error('Sol finished without an actionable review verdict.'));
   });
 
   pi.registerTool({
-    name: planTool, label: 'Record Terra plan',
-    description: 'Record the full plan presented to the user in Terra plan mode.',
+    name: planTool, label: 'Record Sol plan',
+    description: 'Record the full plan presented to the user in Sol plan mode.',
     parameters: Type.Object({ markdown: Type.String(), files: strings, acceptance: strings, checks: Type.Array(Type.Integer({ minimum: 0 })) }),
     async execute(_id, params, _signal, _update, ctx) {
-      if (!session || !isTerra(ctx.model)) throw Error('Terra plan mode is required.');
+      if (!session || !isSol(ctx.model)) throw Error('Sol plan mode is required.');
       const plan = session.recordPlan(params);
       persist();
       return { content: [{ type: 'text', text: `Plan revision ${plan.revision} is ready for user approval.` }], details: plan };
@@ -207,12 +207,12 @@ export function installPlanMode(pi: ExtensionAPI, { runs, getGoAuth }: { runs?: 
 
   pi.registerTool({
     name: reviewTool, label: 'Review factory candidate',
-    description: 'Submit Terra review findings or approve the current verified candidate.',
+    description: 'Submit Sol review findings or approve the current verified candidate.',
     parameters: Type.Object({
       tree: Type.String(), verdict: Type.Union([Type.Literal('approve'), Type.Literal('repair')]), findings: strings,
     }),
     async execute(_id, params, signal, _update, ctx) {
-      if (!session || !isTerra(ctx.model)) throw Error('Only the parent Terra session can review a candidate.');
+      if (!session || !isSol(ctx.model)) throw Error('Only the parent Sol session can review a candidate.');
       const current = session;
       const abort = () => { void current.cancel(); };
       signal?.addEventListener('abort', abort, { once: true });

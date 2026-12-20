@@ -1,6 +1,6 @@
 # Pi Coding Factory
 
-Plan, build, review, and publish a change from Pi. Terra plans and reviews. A worker implements and repairs in a separate Git worktree. Every delegated role runs as a child Pi session.
+Plan, build, review, and publish a change from Pi. GPT-6.2 Sol plans and reviews. DeepSeek V4.1 Flash 1214 implements and repairs in a separate Git worktree. Every delegated role runs as a child Pi session.
 
 ## Setup
 
@@ -10,7 +10,7 @@ Use Node.js 22.19+, Git, and Pi 1.7+. Sign in to OpenAI Codex in Pi with `/login
 pi install /absolute/path/to/pi-coding-factory
 ```
 
-To use OpenCode Go, install pnpm and run `npx @opencode/console setup pi`. The factory resolves the Go credential through Pi, uses DeepSeek when all three Go meters show available allowance, and falls back to Pi Luna when Go is unavailable.
+To use OpenCode Go, install pnpm and run `npx @opencode/console setup pi`. The factory resolves the Go credential through Pi, requires available allowance on all three Go meters, and verifies the worker model before planning and at each dispatch. If Go is unavailable or its model alias changes to another version, execution stops with the reason in Pi.
 
 Commit a `.factory.json` with your project's verification commands. Commands use argument arrays. Add a `setup` array for any commands the worktrees need before checks.
 
@@ -18,7 +18,7 @@ Commit a `.factory.json` with your project's verification commands. Commands use
 { "checks": [["npm", "test"]] }
 ```
 
-## Plan from the Pi prompt
+## Build from the Pi prompt
 
 Type a request directly in the prompt line. Batch work runs in child Pi sessions, so no separate CLI is required.
 
@@ -28,13 +28,13 @@ Type a request directly in the prompt line. Batch work runs in child Pi sessions
 /factory run --prompt "Add a dry-run option and test its output."
 ```
 
-The first two commands preview a plan as task summaries with file scope, acceptance criteria, and checks. The third plans again and executes. To discuss and revise a plan in the same conversation, press **Ctrl+Alt+P**, describe the change, then type **execute the plan** when Terra has recorded it. Press the shortcut again to leave plan mode.
+The first and third commands plan, implement, check, review, repair when needed, and publish automatically. The second command previews the plan. To discuss and revise a plan in the same conversation, press **Ctrl+Alt+P**, describe the change, then type **execute the plan** when Sol has recorded it. Press the shortcut again to leave plan mode.
 
 Run `/factory` with no arguments for short examples.
 
 ## Watch and open agents
 
-Live status sits above the prompt: role, model, phase, elapsed time, and the latest activity. Open a run to browse it.
+Live status shows the role, model, phase, elapsed time, and latest activity above the prompt. The parent transcript keeps the plan, check results, repair findings, and publication report. Open a run to browse it.
 
 ```text
 /factory agents
@@ -48,7 +48,7 @@ Use **↑/↓** to select an agent, **Enter** to open its transcript, and **Esc*
 
 The clip browses saved plan, implementation, and review agents, opens the implementation and review transcripts, and expands a code-reading result. It ends on the agent list.
 
-Across three plan and review pairs, scoped handoffs cut median uncached input by 37%. Three repair and review pairs showed a 30.3% reduction. All 12 runs passed acceptance checks. [Method and pair data](docs/usage-benchmark.md).
+In the historical Terra benchmark, across three plan and review pairs, scoped handoffs cut median uncached input by 37%. Three repair and review pairs showed a 30.3% reduction. All 12 runs passed acceptance checks. [Method and pair data](docs/usage-benchmark.md).
 
 ## Other commands
 
@@ -64,7 +64,7 @@ Across three plan and review pairs, scoped handoffs cut median uncached input by
 
 ## What execution does
 
-Run on a named feature branch with an `origin` remote. The factory allows up to **five repair rounds**, each followed by review. After approval and passing checks, it pushes to the original feature branch on `origin`. Your starting checkout stays intact.
+Run on `main` or another named branch with an `origin` remote. Direct publication to `master` is blocked. The factory allows up to **five repair rounds**, each followed by verification and review. Every task must integrate successfully and all committed checks must pass on the final tree. The factory then pushes to the starting branch on `origin`. A clean starting checkout fast-forwards to the published commit. If local edits exist, the factory preserves them and reports the commit to pull later. Failed or cancelled runs retain their worktrees and block publication.
 
 Run reports and retained worktrees are under `~/.pi-coding-factory/runs/`. Batch reports include checks, model usage, session paths, and publication status. Worktrees share Git configuration and system access, so use trusted projects and commands.
 

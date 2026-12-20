@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { DEEPSEEK, DEEPSEEK_NAME } from '../extensions/core.mjs';
+
+export const goRoute = { provider: 'opencode-go', model: DEEPSEEK, meterStatus: 'available', reason: 'Available' };
 
 // Fake the Pi RPC process: answer get_state and prompt, then stream JSONL events.
 export function piExec(handler = {}) {
@@ -20,7 +23,7 @@ export function piExec(handler = {}) {
         commands.push(command);
         if (command.type === 'get_state') {
           const data = handler.state?.({ requested, provider, id, sessionDir, sessionFile, commands })
-            ?? { model: { provider, id }, sessionFile, sessionId: 'session-1', thinkingLevel: 'medium' };
+            ?? { model: { provider, id, name: requested === DEEPSEEK ? DEEPSEEK_NAME : id }, sessionFile, sessionId: 'session-1', thinkingLevel: 'medium' };
           reply({ type: 'response', id: command.id, command: 'get_state', success: true, data });
         } else if (command.type === 'prompt') {
           prompts.push(command.message);

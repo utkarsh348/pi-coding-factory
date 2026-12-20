@@ -177,6 +177,7 @@ export class AgentRuns {
     } else if (type === 'message_end') {
       const message = event.message ?? {};
       if (message.role === 'assistant') {
+        if (message.provider && message.model) attempt.observedModel = message.provider + '/' + message.model;
         this.finishAssistant(attempt, message);
       } else if (message.role === 'toolResult' || message.role === 'tool') {
         mergeToolResult(attempt.trace, message);
@@ -236,13 +237,13 @@ export class AgentRuns {
     this.changed();
   }
 
-  async finish(attempt, { cancelled, complete, usage, observedModel, error }) {
+  async finish(attempt, { cancelled, complete, usage, observedModel, modelName, error }) {
     if (!attempt) return;
     await attempt.sessionWrite;
     delete attempt.sessionWrite;
     Object.assign(attempt, { status: cancelled ? 'cancelled' : complete ? 'finished' : 'failed',
       finishedAt: Date.now(), observedModel: observedModel ?? attempt.observedModel,
-      usage, latest: error || (complete ? 'Finished' : 'Stopped') });
+      modelName: modelName ?? attempt.modelName, usage, latest: error || (complete ? 'Finished' : 'Stopped') });
     if (attempt.sessionFile) {
       const restored = await readTrace(attempt.sessionFile).catch(() => undefined);
       if (restored?.entries.length) {

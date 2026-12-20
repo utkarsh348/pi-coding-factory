@@ -194,3 +194,15 @@ test('the monitor renders plans, live status, and bounded lists', () => {
   assert.deepEqual(scrollTranscript(18, 20, 3), { offset: 20, following: true });
   assert.deepEqual(scrollTranscript(0, 20, -3), { offset: 0, following: false });
 });
+
+test('the live widget retains an older running agent after newer agents finish', () => {
+  const running = { role: 'implementation', status: 'running', taskId: 'slow', startedAt: 1,
+    modelName: 'DeepSeek V4.1 Flash 1214', requestedModel: 'opencode-go/deepseek-v4.1-flash' };
+  const finished = Array.from({ length: 6 }, (_, i) => ({
+    role: 'review', status: 'finished', taskId: 'done-' + i, startedAt: i + 2, finishedAt: i + 3,
+  }));
+  const lines = widgetLines([running, ...finished]);
+  assert.ok(lines.length <= 8);
+  assert.match(lines.join('\n'), /slow/);
+  assert.match(lines.join('\n'), /DeepSeek V4.1 Flash 1214/);
+});
